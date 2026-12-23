@@ -1,0 +1,5 @@
+policy_id,product_id,group_id,issue_date,birth_date,entry_age,sex,term_months,pay_months,sum_insured_krw,risk_class,channel,payment_method,pricing_basis,monthly_premium_krw,as_of_date,source_system,load_batch_id,created_at,data_version
+000000000005,TERM01,TERM01-2015,2015-05-20,1969-12-03,45,F,300,120,100000000,standard,GA,auto_debit,KIDI8,25000,2025-07-02,PAS,B-ERR,2025-07-02T12:00:00+09:00,B-ERR-v1
+000000000019,TERM01,TERM01-2020,2020-07-01,1990-02-07,30,F,360,240,100000000,standard,TM,auto_debit,KIDI9,6700,2025-07-02,PAS,B-ERR,2025-07-02T12:00:00+09:00,B-ERR-v1
+000000000021,TERM01,TERM01-2025,2025-06-20,1988-03-03,37,M,276,120,0,standard,GA,auto_debit,KIDI10,12000,2025-07-02,PAS,B-ERR,2025-07-02T12:00:00+09:00,B-ERR-v1
+000000000022,TERM01,TERM01-2025,2025-06-23,1977-08-14,47,M,156,120,0,standard,GA,auto_debit,KIDI10,9500,2025-07-02,PAS,B-ERR,2025-07-02T12:00:00+09:00,B-ERR-v1

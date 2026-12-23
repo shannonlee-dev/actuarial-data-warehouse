@@ -1,0 +1,245 @@
+"""원천 CSV 적재와 검사 규칙 목록.
+
+1. 데이터셋 폴더와 추가 배치 폴더의 CSV를 모든 열 TEXT로 `stg_*`에 넣는다.
+2. 계약 → 담보 → 사건 → 거래 순으로, 테이블마다 정해진 처리 순서대로 staging 행을
+   하나씩 `RULES`에 대 본다. 처음 걸린 규칙 하나로 `quarantine`에 보내고, 하나도
+   걸리지 않으면 형을 바꿔 통과 테이블에 넣는다. 규칙은 그때까지 통과한 행을 기준으로
+   판단한다.
+3. `closes.csv`는 통제 파일이라 검사 없이 `closes`에 넣는다(데이터셋 폴더의 것만).
+
+규칙은 (이름, 대상 테이블, SQL 조건, 사유)의 목록이고, 적재 코드는 규칙 이름을 모른다.
+"""
+import csv
+import json
+import sqlite3
+from pathlib import Path
+from typing import NamedTuple, Sequence
+
+ROOT = Path(__file__).resolve().parent.parent
+SCHEMA = ROOT / "sql" / "schema.sql"
+
+META = ("as_of_date", "source_system", "load_batch_id", "created_at", "data_version")
+CLOSE_COLUMNS = ("close_id", "as_of_date", "close_type", "cutoff_at", "data_version",
+                 "observation_start")
+
+
+class Source(NamedTuple):
+    table: str          # 통과 테이블. staging은 stg_<table>, CSV는 <table>.csv
+    columns: tuple      # CSV 업무 열(메타데이터 열은 META로 뒤에 붙는다)
+    integers: tuple     # 통과 테이블에서 정수로 바꿀 열
+    key: tuple          # 행 키(격리 row_key, 재전송 판정)
+    loaded_at: str      # 이 행의 적재 시각 열
+    order: str          # 처리 순서
+
+
+SOURCES = (
+    Source("contracts",
+           ("policy_id", "product_id", "group_id", "issue_date", "birth_date", "entry_age",
+            "sex", "term_months", "pay_months", "sum_insured_krw", "risk_class", "channel",
+            "payment_method", "pricing_basis", "monthly_premium_krw"),
+           ("entry_age", "term_months", "pay_months", "sum_insured_krw",
+            "monthly_premium_krw"),
+           ("policy_id",), "created_at", "created_at, policy_id, stg_id"),
+    Source("coverages",
+           ("policy_id", "coverage_id", "sum_insured_krw", "monthly_premium_krw"),
+           ("sum_insured_krw", "monthly_premium_krw"),
+           ("policy_id", "coverage_id"), "created_at", "created_at, policy_id, coverage_id, stg_id"),
+    Source("events",
+           ("event_id", "policy_id", "event_type", "event_date", "loaded_at", "cause"),
+           (),
+           ("event_id",), "loaded_at", "loaded_at, event_date, event_id, stg_id"),
+    Source("transactions",
+           ("event_id", "item", "amount_krw"),
+           ("amount_krw",),
+           ("event_id", "item"), "created_at", "created_at, event_id, item, stg_id"),
+)
+_BY_TABLE = {s.table: s for s in SOURCES}
+
+
+def _typed(source: Source, column: str, ref: str) -> str:
+    """staging 원문 → 통과 테이블 값. 빈 문자열은 NULL, 정수 열은 숫자가 아니면 NULL.
+
+    NULL은 통과 테이블의 NOT NULL에 걸려 적재가 실패한다. 결측을 0으로 숨기지 않는다.
+    """
+    value = f"{ref}.{column}"
+    if column in source.integers:
+        return (f"(CASE WHEN {value} GLOB '[0-9]*' AND {value} NOT GLOB '*[^0-9]*'"
+                f" THEN CAST({value} AS INTEGER) END)")
+    return f"NULLIF({value}, '')"
+
+
+def _differs(source: Source, passed: str, ref: str) -> str:
+    """통과한 행(passed)과 staging 행(ref)의 업무 열이 하나라도 다르면 참."""
+    return " OR ".join(f"{passed}.{c} IS NOT {_typed(source, c, ref)}"
+                       for c in source.columns if c not in source.key)
+
+
+class Rule(NamedTuple):
+    name: str
+    table: str          # 대상 원천 테이블. 조건은 stg_<table>의 한 행에 대해 평가한다
+    sql_where: str
+    reason: str
+
+
+RULES: list[Rule] = [
+    Rule("missing_event_type", "events",
+         "TRIM(COALESCE(stg_events.event_type, '')) = ''",
+         "종료코드 결측"),
+    Rule("unknown_policy_id", "events",
+         "NOT EXISTS (SELECT 1 FROM contracts AS c WHERE c.policy_id = stg_events.policy_id)",
+         "ID 앞자리 0 누락 등 계약 없음"),
+    Rule("duplicate_event_id", "events",
+         "EXISTS (SELECT 1 FROM events AS e WHERE e.event_id = stg_events.event_id)",
+         "중복 사건 키"),
+    Rule("loaded_before_event", "events",
+         "substr(stg_events.loaded_at, 1, 10) < stg_events.event_date",
+         "보고일이 사건일보다 앞섬"),
+    Rule("event_before_issue", "events",
+         "stg_events.event_date < (SELECT c.issue_date FROM contracts AS c"
+         " WHERE c.policy_id = stg_events.policy_id)",
+         "가입 전 사고"),
+    Rule("event_after_death", "events",
+         "EXISTS (SELECT 1 FROM events AS e WHERE e.policy_id = stg_events.policy_id"
+         " AND e.event_type = 'death' AND stg_events.event_date > e.event_date)",
+         "사망 후 사건"),
+    Rule("premium_after_maturity", "events",
+         "stg_events.event_type = 'premium'"
+         " AND EXISTS (SELECT 1 FROM events AS e WHERE e.policy_id = stg_events.policy_id"
+         " AND e.event_type = 'maturity' AND stg_events.event_date > e.event_date)",
+         "만기 후 보험료"),
+    Rule("zero_sum_insured", "contracts",
+         f"{_typed(_BY_TABLE['contracts'], 'sum_insured_krw', 'stg_contracts')} = 0",
+         "가입금액 0"),
+    Rule("conflicting_contract_resend", "contracts",
+         "EXISTS (SELECT 1 FROM contracts AS c WHERE c.policy_id = stg_contracts.policy_id"
+         f" AND ({_differs(_BY_TABLE['contracts'], 'c', 'stg_contracts')}))",
+         "속성이 바뀐 재적재"),
+]
+
+
+def connect() -> sqlite3.Connection:
+    """새 메모리 DB에 schema.sql을 적용한다."""
+    db = sqlite3.connect(":memory:")
+    db.executescript(SCHEMA.read_text(encoding="utf-8"))
+    return db
+
+
+def _read_csv(path: Path, expected: tuple) -> list[dict]:
+    with open(path, encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        if tuple(reader.fieldnames or ()) != expected:
+            raise ValueError(f"{path}: 열이 {expected}가 아니다: {reader.fieldnames}")
+        return list(reader)
+
+
+def _stage(db, source: Source, path: Path) -> None:
+    if not path.exists():
+        return
+    columns = source.columns + META
+    rows = _read_csv(path, columns)
+    db.executemany(
+        f"INSERT INTO stg_{source.table} ({', '.join(columns)})"
+        f" VALUES ({', '.join('?' * len(columns))})",
+        [tuple(r[c] for c in columns) for r in rows])
+
+
+def _load_closes(db, path: Path) -> None:
+    if not path.exists():
+        return
+    rows = _read_csv(path, CLOSE_COLUMNS)
+    db.executemany(
+        f"INSERT INTO closes ({', '.join(CLOSE_COLUMNS)})"
+        f" VALUES ({', '.join('?' * len(CLOSE_COLUMNS))})",
+        [tuple(r[c] for c in CLOSE_COLUMNS) for r in rows])
+
+
+def _matches(db, rule: Rule, stg_id: int) -> bool:
+    sql = f"SELECT 1 FROM stg_{rule.table} WHERE stg_id = ? AND ({rule.sql_where})"
+    return db.execute(sql, (stg_id,)).fetchone() is not None
+
+
+def _row_key(source: Source, record: dict) -> str:
+    return "|".join(record[k] for k in source.key) or f"stg_id={record['stg_id']}"
+
+
+def _quarantine(db, source: Source, record: dict, hit: Rule) -> None:
+    raw = {k: v for k, v in record.items() if k != "stg_id"}
+    db.execute(
+        "INSERT INTO quarantine (source_table, row_key, load_batch_id, loaded_at, rule,"
+        " reason, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (source.table, _row_key(source, record), record["load_batch_id"],
+         record[source.loaded_at], hit.name, hit.reason, json.dumps(raw, ensure_ascii=False)))
+
+
+def _accept(db, source: Source, record: dict) -> None:
+    """통과 테이블에 넣는다. 같은 키의 행이 이미 있으면 같은 내용일 때만 재전송으로 센다."""
+    columns = source.columns + META
+    stg = f"stg_{source.table}"
+    inserted = db.execute(
+        f"INSERT INTO {source.table} ({', '.join(columns)})"
+        f" SELECT {', '.join(_typed(source, c, stg) for c in columns)}"
+        f" FROM {stg} WHERE stg_id = ? ON CONFLICT DO NOTHING",
+        (record["stg_id"],)).rowcount
+    if inserted:
+        return
+    same_key = " AND ".join(f"p.{k} = s.{k}" for k in source.key)
+    conflict = db.execute(
+        f"SELECT 1 FROM {source.table} AS p JOIN {stg} AS s ON {same_key}"
+        f" WHERE s.stg_id = ? AND ({_differs(source, 'p', 's')})",
+        (record["stg_id"],)).fetchone()
+    if conflict is not None:
+        raise ValueError(f"{source.table} {_row_key(source, record)}: 같은 키로 내용이 다른 행이"
+                         " 왔는데 이를 거르는 규칙이 없다")
+    db.execute(
+        "INSERT INTO resends (source_table, row_key, load_batch_id, loaded_at)"
+        " VALUES (?, ?, ?, ?)",
+        (source.table, _row_key(source, record), record["load_batch_id"],
+         record[source.loaded_at]))
+
+
+def _process(db, source: Source, after_stg_id: int) -> None:
+    rules = [r for r in RULES if r.table == source.table]
+    cursor = db.execute(
+        f"SELECT * FROM stg_{source.table} WHERE stg_id > ? ORDER BY {source.order}",
+        (after_stg_id,))
+    names = [d[0] for d in cursor.description]
+    for values in cursor.fetchall():
+        record = dict(zip(names, values))
+        hit = next((r for r in rules if _matches(db, r, record["stg_id"])), None)
+        if hit is None:
+            _accept(db, source, record)
+        else:
+            _quarantine(db, source, record, hit)
+
+
+def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> None:
+    """데이터셋과 추가 배치를 staging에 넣고 규칙으로 통과·격리를 나눈다.
+
+    폴더에 없는 CSV는 건너뛴다(오류 배치는 계약·사건만 있다).
+    """
+    dirs = [Path(dataset_dir), *(Path(d) for d in extra_batches)]
+    with db:
+        starts = {s.table: db.execute(f"SELECT COALESCE(MAX(stg_id), 0) FROM stg_{s.table}")
+                  .fetchone()[0] for s in SOURCES}
+        for d in dirs:
+            for source in SOURCES:
+                _stage(db, source, d / f"{source.table}.csv")
+        _load_closes(db, Path(dataset_dir) / "closes.csv")
+        for source in SOURCES:
+            _process(db, source, starts[source.table])
+
+
+def batch_counts(db: sqlite3.Connection) -> list[tuple[str, int, int, int]]:
+    """배치별 (load_batch_id, 원천 행, 통과 행, 격리 행).
+
+    세 수를 서로 다른 테이블에서 따로 센다. 원천 = staging, 통과 = 통과 테이블과
+    재전송 기록, 격리 = quarantine. 그래야 원천 = 통과 + 격리가 검사가 된다.
+    """
+    parts = [f"SELECT load_batch_id, 'source' AS kind FROM stg_{s.table}" for s in SOURCES]
+    parts += [f"SELECT load_batch_id, 'passed' FROM {s.table}" for s in SOURCES]
+    parts += ["SELECT load_batch_id, 'passed' FROM resends",
+              "SELECT load_batch_id, 'quarantined' FROM quarantine"]
+    sql = ("SELECT load_batch_id, SUM(kind = 'source'), SUM(kind = 'passed'),"
+           " SUM(kind = 'quarantined') FROM (" + " UNION ALL ".join(parts) + ")"
+           " GROUP BY load_batch_id ORDER BY load_batch_id")
+    return [tuple(r) for r in db.execute(sql).fetchall()]
