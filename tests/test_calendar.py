@@ -33,6 +33,9 @@ class CalendarTest(unittest.TestCase):
                   "2025-12-25"]:
             self.assertFalse(is_business_day(date.fromisoformat(s)), s)
         self.assertTrue(is_business_day(date(2025, 3, 4)))
+        # 2017 추석 전날이 개천절과 겹쳐 10-06이 대체공휴일
+        self.assertFalse(is_business_day(date(2017, 10, 6)))
+        self.assertTrue(is_business_day(date(2017, 10, 10)))
         self.assertFalse(is_business_day(date(2025, 3, 8)))  # Saturday
 
     def test_standard_closes(self):
