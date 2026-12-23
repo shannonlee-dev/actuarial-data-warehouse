@@ -41,6 +41,22 @@ class PricingTest(unittest.TestCase):
                 self.assertEqual(pre, int(round(unrounded * (1 - d), -1)))
                 self.assertEqual(std, int(round(unrounded, -1)))
 
+    def test_net_premium_hand_computed(self):
+        v = 1 / (1 + params.INTEREST)
+        si = 100_000_000
+        for sex, x in (("M", 40), ("F", 35)):
+            q0, q1, q2 = (pricing_qx(sex, x + t) for t in range(3))
+            p0, p1 = 1 - q0, 1 - q1
+            # 1년 만기, 1년 납: SI*v*q
+            self.assertAlmostEqual(net_annual_premium(sex, x, 1, 1, si) / (si * v * q0), 1.0, delta=1e-12)
+            # 2년 만기, 1년 납: 분모 ä = 1
+            want = si * (v * q0 + v ** 2 * p0 * q1)
+            self.assertAlmostEqual(net_annual_premium(sex, x, 2, 1, si) / want, 1.0, delta=1e-12)
+            # 3년 만기, 2년 납: 분모 ä = 1 + v*p0
+            a1 = v * q0 + v ** 2 * p0 * q1 + v ** 3 * p0 * p1 * q2
+            want = si * a1 / (1 + v * p0)
+            self.assertAlmostEqual(net_annual_premium(sex, x, 3, 2, si) / want, 1.0, delta=1e-12)
+
     def test_rider_premium(self):
         self.assertEqual(rider_premium(100_000_000), 2_000)
         self.assertEqual(rider_premium(50_000_000), 1_000)
