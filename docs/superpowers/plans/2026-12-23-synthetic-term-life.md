@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 작업 폴더: `/home/shannon/__dev/actuary-project/13-actuarial-data-warehouse`(독립 git 저장소). 브랜치 `synthetic-term-life`. 태스크마다 커밋하고 푸시하지 않는다. 커밋 메시지 끝에 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- 작업 폴더: 이 저장소의 최상위 폴더(독립 git 저장소). 브랜치 `synthetic-term-life`. 태스크마다 커밋하고 푸시하지 않는다. 커밋 메시지 끝에 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Python 3.10+ 표준 라이브러리와 SQLite만 쓴다. 새 패키지를 설치하지 않는다. 이 폴더 밖의 파일을 읽지 않는다.
 - `data/sample.sql`, `sql/snapshot.sql`, `run.py`, `tests/test_snapshot.py`를 바꾸지 않는다. 상위 폴더의 `make check`(`cd .. && make check`)가 계속 통과해야 한다.
 - 테스트 명령: 이 폴더에서 `python3 -m unittest discover -s tests -v`.

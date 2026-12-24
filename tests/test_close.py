@@ -1,6 +1,7 @@
 import contextlib
 import csv
 import io
+import os
 import re
 import shutil
 import tempfile
@@ -279,6 +280,64 @@ class CliTests(unittest.TestCase):
         shutil.copytree(FIXED20, dataset)
         (dataset / "events.csv").unlink()
         self.assert_fails([dataset], "events.csv")
+
+    def test_bad_files_are_told_in_one_line(self):
+        dataset = self.root / "data" / "fixed20"
+        for name, extra in (("closes.csv", b"x,,final,,,\n"), ("events.csv", b"\xff\n")):
+            with self.subTest(file=name):
+                shutil.copytree(FIXED20, dataset)
+                with open(dataset / name, "ab") as f:
+                    f.write(extra)
+                self.assert_fails([dataset], str(dataset / name))
+                shutil.rmtree(dataset)
+
+    def changed_dataset(self, name, file, old, new):
+        """고정 20건의 <file>에서 old를 처음 한 번만 new로 바꾼 사본."""
+        dataset = Path(shutil.copytree(FIXED20, self.root / "data" / name))
+        text = (dataset / file).read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        (dataset / file).write_text(text.replace(old, new, 1), encoding="utf-8", newline="")
+        return dataset
+
+    def test_two_observation_starts(self):
+        dataset = self.changed_dataset("fixed20", "closes.csv", "2024-10-01", "2024-11-01")
+        self.assert_fails([dataset], "observation_start", "2024-10-01, 2024-11-01")
+
+    def test_two_initial_closes_for_one_date(self):
+        dataset = self.changed_dataset(
+            "fixed20", "closes.csv", "2025-03-31-initial,2025-03-31", "x,2025-06-30")
+        self.assert_fails([dataset], "2025-06-30의 1차 마감이 둘 이상")
+
+    def test_unbalanced_rollforward(self):
+        # 가입이 실효(2025-02-01)보다 하루 뒤의 일로 적혀 있다
+        dataset = self.changed_dataset(
+            "fixed20", "events.csv", "000000000009-0001,000000000009,issue,2022-11-10,2022-11-11",
+            "000000000009-0001,000000000009,issue,2025-02-02,2025-02-02")
+        self.assert_fails([dataset], "증감 공식이 맞지 않는다")
+
+    def test_message_with_a_line_break_stays_in_one_line(self):
+        dataset = self.changed_dataset("fixed20", "closes.csv", ",initial,", ',"ini\ntial",')
+        self.assert_fails([dataset], "close_type의 값 'ini tial'")
+
+    def test_out_that_cannot_be_a_folder(self):
+        out = self.root / "results" / "fixed20" / "close_summary.csv"
+        for path in (out, out / "below"):
+            with self.subTest(out=path):
+                self.assert_fails([FIXED20, "--out", path], "쓰지 못했다", str(path))
+
+    @unittest.skipIf(os.geteuid() == 0, "root는 권한과 상관없이 쓴다")
+    def test_out_without_permission(self):
+        folder = self.root / "locked"
+        folder.mkdir(mode=0o555)
+        self.assert_fails([FIXED20, "--out", folder / "out"], "쓰지 못했다", str(folder / "out"))
+        self.assert_fails([FIXED20, "--out", folder], "쓰지 못했다", str(folder))
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "늘 가득 찬 장치 /dev/full이 없다")
+    def test_full_disk(self):
+        out = self.root / "full"
+        out.mkdir()
+        (out / "handoff_events.csv").symlink_to("/dev/full")
+        self.assert_fails([FIXED20, "--out", out], "쓰지 못했다", str(out), "No space left")
 
 
 class RunTests(unittest.TestCase):
