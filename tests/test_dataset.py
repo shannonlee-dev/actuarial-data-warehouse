@@ -4,10 +4,11 @@ import unittest
 from collections import defaultdict
 from pathlib import Path
 
-from closing.close import balance, run_closes
+from closing.close import balance, run_closes, write_results
 from closing.load import META
+from generate import ASSET_SEED, ASSET_VERSION, DATASETS
 from generator.assets import build_assets
-from generator.dataset import build_dataset, write_dataset
+from generator.dataset import build_dataset, write_assets, write_dataset
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
@@ -20,15 +21,24 @@ def read(path):
         return list(csv.DictReader(f))
 
 
+def assert_same_files(test, fresh, committed):
+    """두 폴더의 파일 이름과 바이트가 같아야 한다."""
+    names = sorted(p.name for p in committed.iterdir())
+    test.assertEqual(sorted(p.name for p in fresh.iterdir()), names)
+    for name in names:
+        if (fresh / name).read_bytes() != (committed / name).read_bytes():
+            test.fail(f"{committed / name}: 다시 만든 파일과 다르다")
+
+
 class DatasetFileTest(unittest.TestCase):
     def test_regeneration_is_byte_identical(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            write_dataset(build_dataset(45, 55, 13100, "control"), Path(tmp), "dev100-v1")
-            names = sorted(p.name for p in (DATA / "dev100").iterdir())
-            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), names)
-            for name in names:
-                self.assertEqual((Path(tmp) / name).read_bytes(),
-                                 (DATA / "dev100" / name).read_bytes(), name)
+        for name, n_pre, n_new, seed, variant, version in DATASETS:
+            with self.subTest(dataset=name), tempfile.TemporaryDirectory() as tmp:
+                write_dataset(build_dataset(n_pre, n_new, seed, variant), Path(tmp), version)
+                assert_same_files(self, Path(tmp), DATA / name)
+        with self.subTest(dataset="assets"), tempfile.TemporaryDirectory() as tmp:
+            write_assets(build_assets(ASSET_SEED), Path(tmp), ASSET_VERSION)
+            assert_same_files(self, Path(tmp), DATA / "assets")
 
     def test_sizes(self):
         for name, count in (("dev100", 100), ("full1000-control", 1000),
@@ -80,6 +90,15 @@ class GeneratedCloseTest(unittest.TestCase):
             for row in run.summary:
                 self.assertEqual((row["status"], row["quarantined_rows"]), ("확정", 0),
                                  (name, row["close_id"]))
+
+    def test_committed_results_are_current(self):
+        fixed20 = DATA / "fixed20"
+        runs = {**self.runs, "fixed20": run_closes(fixed20),
+                "fixed20-with-errors": run_closes(fixed20, [DATA / "errors" / "B-ERR"])}
+        for name, run in runs.items():
+            with self.subTest(results=name), tempfile.TemporaryDirectory() as tmp:
+                write_results(run, Path(tmp))
+                assert_same_files(self, Path(tmp), ROOT / "results" / name)
 
     def test_generated_rollforward_balances(self):
         for name, run in self.runs.items():
