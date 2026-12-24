@@ -1,0 +1,7 @@
+close_id,as_of_date,close_type,cutoff_at,data_version,observation_start
+2024-12-31-initial,2024-12-31,initial,2025-01-02T18:00:00+09:00,fixed20-v1,2024-10-01
+2024-12-31-reclose,2024-12-31,reclose,2025-01-06T18:00:00+09:00,fixed20-v1,2024-10-01
+2025-03-31-initial,2025-03-31,initial,2025-04-01T18:00:00+09:00,fixed20-v1,2024-10-01
+2025-03-31-reclose,2025-03-31,reclose,2025-04-03T18:00:00+09:00,fixed20-v1,2024-10-01
+2025-06-30-initial,2025-06-30,initial,2025-07-01T18:00:00+09:00,fixed20-v1,2024-10-01
+2025-06-30-reclose,2025-06-30,reclose,2025-07-03T18:00:00+09:00,fixed20-v1,2024-10-01

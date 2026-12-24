@@ -1,0 +1,17 @@
+as_of_date_val,line_id,line_name,side,amount_krw,as_of_date,source_system,load_batch_id,created_at,data_version
+2025-03-31,accumulated_oci,기타포괄손익누계액,equity,0,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,capital_stock,자본금,equity,500000000000,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,insurance_liabilities,보험부채,liability,17265993901307,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,invested_assets,운용자산,asset,20000000000000,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,non_invested_assets,비운용자산,asset,1000000000000,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,other_liabilities,기타부채,liability,600000000000,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,retained_earnings,이익잉여금,equity,1390000000000,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,subordinated_debt,후순위채,liability,1244006098693,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-06-30,accumulated_oci,기타포괄손익누계액,equity,152018296080,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,capital_stock,자본금,equity,500000000000,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,insurance_liabilities,보험부채,liability,17265993901307,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,invested_assets,운용자산,asset,20152018296080,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,non_invested_assets,비운용자산,asset,1000000000000,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,other_liabilities,기타부채,liability,600000000000,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,retained_earnings,이익잉여금,equity,1390000000000,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,subordinated_debt,후순위채,liability,1244006098693,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1

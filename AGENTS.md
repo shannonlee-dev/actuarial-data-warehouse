@@ -8,5 +8,6 @@
 - 계산과 검증에 같은 결과 열을 재사용하지 않는다. 입력 오류와 검증 실패를 결과 0으로 숨기지 않는다.
 - 중복 거래 키, 가입 전 사고, 사망 후 해지, 만기 후 보험료를 격리한다. 담보 두 개를 연결해도 계약 보험료가 두 번 집계되면 안 된다.
 - Python 3.10 이상에서 `python3 run.py`와 `python3 -m unittest discover -s tests -v`로 표본을 확인한다.
+- `python3 generate.py`, `python3 close.py data/fixed20`, `python3 close.py data/fixed20 --with data/errors/B-ERR`, `python3 compare.py`로 데이터와 마감 결과를 다시 만든다.
 
 완료 시 README의 완료 기준별로 재현 절차, 증빙 위치와 남은 한계를 표시한다. 개별 예제의 통과와 전체 업무의 완료를 구분한다.
