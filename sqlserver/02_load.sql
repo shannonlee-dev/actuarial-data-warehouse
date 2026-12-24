@@ -62,6 +62,9 @@ BEGIN
                 EXEC sp_executesql @sql, N'@rows bigint OUTPUT', @rows OUTPUT;
             END TRY
             BEGIN CATCH
+                -- 7330은 파일에서 행을 읽지 못했다는 뜻이다. 디스크나 로그가 찼을 때처럼 입력 탓이
+                -- 아닌 오류는 그대로 알린다
+                IF ERROR_NUMBER() <> 7330 THROW;
                 SET @message = CONCAT(@batch, '/', @name, '.csv: 읽지 못하는 행이 있다.',
                                       ' 400바이트가 넘는 값이 있는지 본다 (', ERROR_MESSAGE(), ')');
                 EXEC clean.stop_load @message;

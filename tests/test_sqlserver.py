@@ -752,7 +752,7 @@ class ServerTests(unittest.TestCase):
                 if name in closes:
                     self.assert_files_equal(expected, actual)
                 else:
-                    self.assertIsInstance(expected, ValueError)
+                    self.assertIsInstance(expected, InputError)
                     self.assertIsInstance(actual, sqlserver.ServerInputError)
 
     def test_odd_values_are_written_alike(self):
@@ -909,7 +909,7 @@ class ServerTests(unittest.TestCase):
                              "^SQL Server만 멈췄다: 2025-06-30-initial: 증감이 맞지 않는다")
         self.assertRegex(self.failed_verify(dataset),
                          "^두 엔진이 모두 멈췄다. SQL Server: .*증감이 맞지.* SQLite: .*증감 공식이")
-        # 1차 마감이 둘이면 SQLite 쪽은 InputError가 아닌 오류로 멈춘다
+        # 1차 마감이 둘이면 두 엔진이 저마다 입력 오류로 멈춘다
         dataset = self.dataset()
         rows = [(c["close_id"], "2025-06-30", c["close_type"], c["cutoff_at"])
                 for c in read_closes(dataset)]
@@ -1283,6 +1283,20 @@ class ServerTests(unittest.TestCase):
             f.write(f"{key},2025-06-30,reclose,{value},v1,2024-10-01\n")
         with self.assertRaisesRegex(sqlserver.ServerInputError, f"cutoff_at의 값 '{value}'"):
             sqlserver.load_dataset(dataset)
+
+    def test_full_database_is_not_bad_input(self):
+        """공간이 모자라 멈춘 것을 읽지 못하는 입력으로 알리지 않는다."""
+        dataset = self.dataset()
+        write_source(dataset, "events", read_source(dataset, "events") + [
+            event(f"A-{i:0200}", "A", "premium", "2025-06-01") for i in range(40_000)])
+        name, scripts = sqlserver._database_name(dataset, ()), sqlserver._scripts
+        for file, numbers in ((name, "1101|1105"), (f"{name}_log", "9002")):
+            stop_growth = (f"ALTER DATABASE [{name}]"
+                           f" MODIFY FILE (NAME = [{file}], FILEGROWTH = 0);\nGO\n")
+            with (self.subTest(numbers), mock.patch.object(
+                    sqlserver, "_scripts", lambda names: stop_growth + scripts(names)),
+                  self.assertRaisesRegex(sqlserver.ServerError, rf"^SQL 실행 실패\(({numbers})\)")):
+                sqlserver.load_dataset(dataset)
 
     def test_failed_load_leaves_no_database(self):
         dataset = self.dataset()

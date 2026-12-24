@@ -1,7 +1,7 @@
 """평가일 스냅샷, 사건 재생 증감, 재마감 차이, 마감 실행과 결과 쓰기.
 
 1. 스냅샷은 `sql/status.sql`로 만든다. 한 번 만든 마감본은 `close_snapshots`에 저장하고
-   다시 계산하지 않는다(덮어쓰지 않는다).
+   다시 계산하지 않는다(덮어쓰지 않는다). 임시 DB라서 한 번의 실행 안에서만 그렇다.
 2. 증감은 직전 같은 종류 마감본(기초)에서 출발한다. 기초 이후 적재된 직전 평가일 이전
    사건은 전기 정정으로 따로 보이고, 그 밖의 증감은 Python으로 사건을 계약별로 재생해
    센다. 재생은 `status.sql`을 쓰지 않으므로, 기초 + 증감 = 기말이 SQL과 Python의 대사다.
@@ -266,7 +266,8 @@ def _handoff(db, closes_: Sequence[Close]) -> list[tuple]:
     """
     starts = {c.observation_start for c in closes_}
     if len(starts) != 1:
-        raise ValueError(f"마감 목록의 observation_start가 하나가 아니다: {sorted(starts)}")
+        raise InputError("closes.csv: observation_start가 하나가 아니다:"
+                         f" {', '.join(sorted(map(str, starts)))}")
     recloses = [c for c in closes_ if c.close_type == "reclose"] or list(closes_)
     last = max(recloses, key=lambda c: c.cutoff_at)
     attributes = ", ".join(f"c.{a}" for a in CONTRACT_ATTRIBUTES)
@@ -321,7 +322,7 @@ def run_closes(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> CloseRu
             initials = [p for p in all_closes
                         if p.close_type == "initial" and p.as_of_date == c.as_of_date]
             if len(initials) > 1:
-                raise ValueError(f"{c.as_of_date}의 1차 마감이 둘 이상이다")
+                raise InputError(f"closes.csv: {c.as_of_date}의 1차 마감이 둘 이상이다")
             if initials:
                 reclose_diffs[c.close_id] = reclose_diff(db, initials[0], c)
 
