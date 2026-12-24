@@ -91,3 +91,54 @@ KST = timezone(timedelta(hours=9))
 EXTRACT_AT = datetime(2025, 8, 31, 23, 59, 59, tzinfo=KST)
 # 가정 — 보고서 적재 지연 표(일 배치 07:00, 마감 18:00)
 BATCH_TIME, CLOSE_TIME = time(7, 0), time(18, 0)
+
+# --- 자산·자본 (회사 전체의 축소 모형, 정기보험 상품을 받치는 자산이 아니다) ---
+# 관측 — 설계 5.2(두 분기 말 평가일 2025-03-31, 2025-06-30)
+VALUATION_DATES = (date(2025, 3, 31), date(2025, 6, 30))
+# 가정 — 보고서 "생성기에 쓸 값 — 자산·자본" 표. 종류: (금액 비중 %, 건수)
+ASSET_MIX = {
+    "ktb": (32, 60), "special_muni_bond": (12, 65), "corporate_bond": (7, 60), "foreign_bond": (12, 60),
+    "beneficiary_fund": (13, 70), "equity": (4, 60),
+    "policy_loan": (5, 20), "mortgage_pf_loan": (5, 40), "corporate_loan": (5, 40),
+    "real_estate": (1, 5), "cash": (2, 10), "other": (2, 10),
+}
+# 가정 — 같은 표 국내채권 신용등급 행("A"는 A 이하)
+RATING_MIX_DOMESTIC = {"risk_free": .65, "AAA": .28, "AA": .05, "A": .02}
+# 가정 — 같은 표 해외채권 신용등급 행
+RATING_MIX_FOREIGN = {"AAA": .58, "AA": .24, "A": .15, "BBB": .03}
+# 가정 — 같은 표 외화 통화·헤지 행
+CURRENCY_MIX = {"USD": .88, "EUR": .07, "OTHER": .05}
+# 가정 — 같은 표 외화 통화·헤지 행(금액 기준)
+HEDGE_RATIO = 0.85
+# 가정 — 같은 표 회사 규모 행(운용자산 20조, 원)
+INVESTED_ASSETS = 20_000_000_000_000
+# 가정 — 같은 표 회사 규모 행(총자산 21조, 원)
+TOTAL_ASSETS = 21_000_000_000_000
+# 관측 — 같은 표 회사 규모 행(부채 91%, CEO스코어데일리 2025-11)
+LIABILITY_RATIO = 0.91
+# 가정 — 같은 표 가용자본 구성 행(보완자본 40%, IB토마토 2025-12의 41.8% 근사)
+SUPPLEMENTARY_SHARE = 0.40
+# 가정 — 설계 5.2(공정가 변동은 듀레이션 x 금리 변화로 근사). 2분기 금리 -10bp
+RATE_CHANGE_Q2 = -0.0010
+# 가정 — 같은 표 종목 금액 분포 행(로그정규; 로그 표준편차는 출처 없음)
+ASSET_AMOUNT_SIGMA = 0.8
+# 가정 — 듀레이션 환산용 채권·대출 수익률(출처 없음)
+BOND_YIELD = 0.03
+# 가정 — 같은 표 자산 듀레이션 행(30년물 비중 최대, 채권 포트폴리오 10~15년). 종류: {잔존만기 연수: 확률}
+BOND_TENOR_MIX = {
+    "ktb": {3: .05, 5: .05, 10: .20, 20: .20, 30: .50},
+    "special_muni_bond": {3: .15, 5: .20, 10: .35, 20: .20, 30: .10},
+    "corporate_bond": {3: .35, 5: .35, 10: .30},
+    "foreign_bond": {5: .30, 10: .50, 30: .20},
+    "policy_loan": {5: 1.0},
+    "mortgage_pf_loan": {3: .40, 5: .40, 10: .20},
+    "corporate_loan": {3: .50, 5: .50},
+}
+# 가정 — 잔존만기를 위 연수에서 최대 20% 짧게 흩뜨린다(출처 없음)
+TENOR_JITTER = 0.20
+# 가정 — 자본금 5,000억원(출처 없음)
+CAPITAL_STOCK = 500_000_000_000
+# 가정 — 보험부채·후순위채를 뺀 기타 부채 6,000억원(출처 없음)
+OTHER_LIABILITIES = 600_000_000_000
+# 가정 — 가용자본에서 공제하는 무형자산 1,000억원(설계 5.2의 공제 항목 예시, 금액은 출처 없음)
+INTANGIBLE_ASSETS = 100_000_000_000
