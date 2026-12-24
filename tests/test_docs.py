@@ -135,6 +135,35 @@ class DecisionMonthRuleTest(unittest.TestCase):
                          [[f"{a}건", f"{b}건"] for a, b in zip(control[:2], shifted[:2])])
         self.assertIn(f"대조 {control[2]}건, 변화 {shifted[2]}건", text)
 
+    def exposure(self, folder):
+        """13~24회차의 (노출, 절단 뒤 분자, 절단 뒤 노출). 절단은 다음 기일이 2025-05-01부터다."""
+        cells, exits = set(), set()
+        with open(ROOT / "results" / folder / "handoff_events.csv", encoding="utf-8",
+                  newline="") as f:
+            for r in csv.DictReader(f):
+                issue, on = (date.fromisoformat(r[c]) for c in ("issue_date", "event_date"))
+                n = (on.year * 12 + on.month) - (issue.year * 12 + issue.month)
+                if r["event_type"] == "premium" and due_date(issue, n + 1) == on:
+                    k, found = n + 1, cells
+                elif r["event_type"] == "lapse":
+                    k, found = n - 2, exits
+                elif r["event_type"] == "surrender":
+                    k, found = n + 1 if due_date(issue, n + 1) <= on else n, exits
+                else:
+                    continue
+                if 13 <= k <= 24 and due_date(issue, k) >= date(2020, 7, 1):
+                    found.add((r["policy_id"], k, due_date(issue, k + 1) < date(2025, 5, 1)))
+        self.assertEqual(exits - cells, set())      # 분자는 모두 노출 안에 있다
+        return len(cells), sum(cell[2] for cell in exits), sum(cell[2] for cell in cells)
+
+    def test_exposure_in_dictionary(self):
+        control, shifted = self.exposure("full1000-control"), self.exposure("full1000-shifted")
+        self.assertEqual((control, shifted), ((5190, 103, 4976), (5160, 108, 4951)))
+        text = DICTIONARY.read_text(encoding="utf-8")
+        self.assertIn(f"대조 {control[0]:,}, 변화 {shifted[0]:,}", text)
+        self.assertIn(f"대조 {control[1]}건 ÷ {control[2]:,}, 변화 {shifted[1]}건 ÷ {shifted[2]:,}",
+                      text)
+
 
 class ReadmeTest(unittest.TestCase):
     def test_readme_completion_criteria(self):
