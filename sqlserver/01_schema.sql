@@ -278,8 +278,17 @@ BEGIN
 END;
 GO
 
+-- 오류 문구에 쓰는 행의 키. 아주 긴 키가 문구의 한도를 다 써서 거절한 값이 잘리지 않게 줄인다.
+CREATE FUNCTION clean.short_key (@key varchar(801)) RETURNS varchar(810) AS
+BEGIN
+    RETURN CONCAT(LEFT(@key, 200),
+                  IIF(DATALENGTH(@key) > DATALENGTH(LEFT(@key, 200)), '…', ''));
+END;
+GO
+
 -- 입력이 잘못되어 적재를 멈춘다. THROW는 문구의 %를 서식 기호로 읽으므로 두 번 적는다.
--- THROW의 문구는 2,048자까지라 원문은 앞 1,000자만 쓴다.
+-- THROW의 문구는 2,048자까지라 원문은 앞 1,000자만 쓴다. 값은 400자, 줄인 키는 200자까지라 값이
+-- 든 문구는 잘리지 않는다.
 CREATE PROCEDURE clean.stop_load @message nvarchar(max) AS
 BEGIN
     DECLARE @text nvarchar(2048) = REPLACE(LEFT(@message, 1000), N'%', N'%%');

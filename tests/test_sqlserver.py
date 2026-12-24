@@ -654,6 +654,7 @@ class ServerTests(unittest.TestCase):
             "2025-07-03", "2025-07-03T18:00:00", "2025-07-03 18:00:00+09:00",
             "2025-06-31T18:00:00+09:00", "2025-07-03T24:00:00+09:00", "2025-07-03T18:00:00Z",
             "2025-07-03T18:00:00+24:00", "2025-07-03T18:00:00-00:00", "50%",
+            "2025-07-03T18:00:00+09:00:30", "2025-07-03T18:00:00+09:00:30.500000",
             "0001-01-01T08:59:59+09:00", "9999-12-31T15:00:00+00:00")]
         for column, index, value in cases:
             dataset, name = self.dataset(), f"{column} {value!r}"
@@ -714,6 +715,27 @@ class ServerTests(unittest.TestCase):
         path = dataset / "events.csv"
         path.write_text(path.read_text(encoding="utf-8").rstrip("\n") + "\0\n", encoding="utf-8")
         with self.assertRaisesRegex(sqlserver.ServerInputError, "events.csv.*NUL"):
+            sqlserver.load_dataset(dataset)
+
+    def test_long_keys_do_not_hide_the_rejected_value(self):
+        # 키가 아주 길어도 거절한 값은 끝까지 보인다. %는 THROW에 두 번 적혀 자리를 더 차지한다
+        key, value = "%" * 400, "%" * 390 + "끝"
+        for table, changes, column in (
+                ("contracts", {"policy_id": key, "sex": value}, "sex"),
+                ("coverages", {"policy_id": key, "coverage_id": value}, "coverage_id"),
+                ("events", {"event_id": key, "event_type": value}, "event_type"),
+                ("transactions", {"event_id": key, "item": value}, "item")):
+            with self.subTest(table=table):
+                dataset = self.dataset()
+                rows = read_source(dataset, table)
+                write_source(dataset, table, [{**rows[0], **changes}, *rows[1:]])
+                with self.assertRaises(sqlserver.ServerInputError) as stop:
+                    sqlserver.load_dataset(dataset)
+                self.assertRegex(str(stop.exception), rf"^{table} %{{50,}}.*: {column}의 값 '{value}'")
+        dataset = self.dataset()
+        with open(dataset / "closes.csv", "a", encoding="utf-8") as f:
+            f.write(f"{key},2025-06-30,reclose,{value},v1,2024-10-01\n")
+        with self.assertRaisesRegex(sqlserver.ServerInputError, f"cutoff_at의 값 '{value}'"):
             sqlserver.load_dataset(dataset)
 
     def test_failed_load_leaves_no_database(self):

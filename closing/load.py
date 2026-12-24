@@ -206,6 +206,8 @@ def _is_blank(value: str) -> bool:
 
 def _is_cutoff(value: str) -> bool:
     """`YYYY-MM-DDTHH:MM:SS+09:00` 모양이고 한국 시각으로 바꿀 수 있는가. 시간대는 달라도 된다."""
+    if len(value) != 25:        # 시간대에 초가 붙은 +09:00:30은 받지 않는다
+        return False
     try:
         moment = datetime.fromisoformat(value)
         if moment.tzinfo is None or moment.isoformat(timespec="seconds") != value:

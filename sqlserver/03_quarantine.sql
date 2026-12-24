@@ -63,8 +63,8 @@ LEFT JOIN clean.contract_values AS f ON f.seq = w.first_seq;
 
 -- 격리하지 않은 행(재전송 포함)의 값 검사
 DECLARE @bad nvarchar(2048);
-SELECT TOP (1) @bad = CONCAT('contracts ', v.policy_id, ': ', c.name, '의 값 ''', c.value,
-                             '''은 비어 있거나 허용하지 않는 값이다')
+SELECT TOP (1) @bad = CONCAT('contracts ', clean.short_key(v.policy_id),
+                             ': ', c.name, '의 값 ''', c.value, '''은 비어 있거나 허용하지 않는 값이다')
 FROM #contract_result AS r
 JOIN src.contracts AS v ON v.seq = r.seq
 CROSS APPLY (VALUES
@@ -153,8 +153,8 @@ INTO #coverage
 FROM src.coverages;
 
 DECLARE @bad nvarchar(2048);
-SELECT TOP (1) @bad = CONCAT('coverages ', v.policy_id, '|', v.coverage_id, ': ', c.name, '의 값 ''',
-                             c.value, '''은 비어 있거나 허용하지 않는 값이다')
+SELECT TOP (1) @bad = CONCAT('coverages ', clean.short_key(CONCAT(v.policy_id, '|', v.coverage_id)),
+                             ': ', c.name, '의 값 ''', c.value, '''은 비어 있거나 허용하지 않는 값이다')
 FROM #coverage AS r
 JOIN src.coverages AS v ON v.seq = r.seq
 CROSS APPLY (VALUES
@@ -380,8 +380,8 @@ COMMIT;
 
 -- (3) 통과한 행의 값 검사. 규칙에 걸린 행은 값이 잘못되었어도 격리로 끝난다.
 DECLARE @bad nvarchar(2048);
-SELECT TOP (1) @bad = CONCAT('events ', e.event_id, ': ', c.name, '의 값 ''', c.value,
-                             '''은 비어 있거나 허용하지 않는 값이다')
+SELECT TOP (1) @bad = CONCAT('events ', clean.short_key(e.event_id),
+                             ': ', c.name, '의 값 ''', c.value, '''은 비어 있거나 허용하지 않는 값이다')
 FROM clean.event_work AS w
 JOIN src.events AS e ON e.seq = w.seq
 CROSS APPLY (VALUES
@@ -445,8 +445,8 @@ INTO #transaction
 FROM src.transactions;
 
 DECLARE @bad nvarchar(2048);
-SELECT TOP (1) @bad = CONCAT('transactions ', v.event_id, '|', v.item, ': ', c.name, '의 값 ''',
-                             c.value, '''은 비어 있거나 허용하지 않는 값이다')
+SELECT TOP (1) @bad = CONCAT('transactions ', clean.short_key(CONCAT(v.event_id, '|', v.item)),
+                             ': ', c.name, '의 값 ''', c.value, '''은 비어 있거나 허용하지 않는 값이다')
 FROM #transaction AS r
 JOIN src.transactions AS v ON v.seq = r.seq
 CROSS APPLY (VALUES
@@ -533,8 +533,8 @@ GO
 -- ================================================================ 마감 목록
 -- 통제 파일이라 규칙도 격리도 없다. 행마다 값을 검사해 하나라도 잘못되었으면 멈춘다.
 DECLARE @bad nvarchar(2048);
-SELECT TOP (1) @bad = CONCAT('closes ', v.close_id, ': ', c.name, '의 값 ''', c.value,
-                             '''은 비어 있거나 허용하지 않는 값이다')
+SELECT TOP (1) @bad = CONCAT('closes ', clean.short_key(v.close_id),
+                             ': ', c.name, '의 값 ''', c.value, '''은 비어 있거나 허용하지 않는 값이다')
 FROM src.closes AS v
 CROSS APPLY (VALUES
     ('close_id', v.close_id, IIF(TRIM(v.close_id) <> '', 1, 0)),
