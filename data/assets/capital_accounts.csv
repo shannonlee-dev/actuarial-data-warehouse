@@ -1,0 +1,11 @@
+as_of_date_val,account_id,account_name,amount_krw,capital_class,deduction,as_of_date,source_system,load_batch_id,created_at,data_version
+2025-03-31,accumulated_oci,기타포괄손익누계액,0,basic,0,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,capital_stock,자본금,500000000000,basic,0,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,intangible_assets,무형자산,100000000000,basic,1,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,retained_earnings,이익잉여금,1390000000000,basic,0,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-03-31,subordinated_debt,후순위채,1244006098693,supplementary,0,2025-04-01,GL,GL-20250401,2025-04-01T07:00:00+09:00,assets-v1
+2025-06-30,accumulated_oci,기타포괄손익누계액,152018296080,basic,0,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,capital_stock,자본금,500000000000,basic,0,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,intangible_assets,무형자산,100000000000,basic,1,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,retained_earnings,이익잉여금,1390000000000,basic,0,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
+2025-06-30,subordinated_debt,후순위채,1244006098693,supplementary,0,2025-07-01,GL,GL-20250701,2025-07-01T07:00:00+09:00,assets-v1
