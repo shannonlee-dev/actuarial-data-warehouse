@@ -334,6 +334,31 @@ class InputTests(unittest.TestCase):
                 self.assert_stops(table, column, value)
                 (self.dataset / f"{table}.csv").write_bytes(original)
 
+    def test_failed_load_leaves_no_rows(self):
+        # 한 줄씩 읽고 쓰므로, 끝쪽에서 멈출 때는 앞의 행이 이미 DB에 들어가 있다
+        tables = [r[0] for r in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")]
+        self.assertEqual(len(tables), 11)
+        for table, change, word in (
+                ("events", lambda rows: rows[-1].update(cause="unknown"), "cause"),
+                ("transactions", lambda rows: rows[-1].update(item="unknown"), "item"),
+                ("transactions", lambda rows: rows[-1].update(event_id="없음-0001"), "없음-0001"),
+                ("closes", lambda rows: rows.clear(), "데이터 행이 없다")):
+            with self.subTest(table=table, word=word):
+                original = (self.dataset / f"{table}.csv").read_bytes()
+                self.edit(self.dataset, table, change)
+                with self.assertRaisesRegex(InputError, word):
+                    load(self.db, self.dataset, [B_ERR])
+                self.assertEqual({t: self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                                  for t in tables}, dict.fromkeys(tables, 0))
+                (self.dataset / f"{table}.csv").write_bytes(original)
+        load(self.db, self.dataset, [B_ERR])        # 되돌린 DB에 그대로 다시 적재할 수 있다
+        self.assertIn(("B-ERR", 35, 2, 33), batch_counts(self.db))
+
+    def test_database_can_spill_to_disk(self):
+        # 메모리 DB는 저널도 메모리에만 둔다. 디스크로 넘칠 수 있는 임시 DB는 그렇지 않다
+        self.assertNotEqual(self.db.execute("PRAGMA journal_mode").fetchone()[0], "memory")
+
     def test_identical_contract_resend_passes_without_second_row(self):
         load(self.db, self.dataset, [self.resend("contracts")])
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM contracts").fetchone()[0], 20)

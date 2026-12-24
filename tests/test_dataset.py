@@ -1,14 +1,18 @@
 import csv
+import io
 import tempfile
 import unittest
 from collections import defaultdict
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
+import generate
 from closing.close import balance, run_closes, write_results
-from closing.load import META
+from closing.load import META, InputError
 from generate import ASSET_SEED, ASSET_VERSION, DATASETS
 from generator.assets import build_assets
-from generator.dataset import build_dataset, write_assets, write_dataset
+from generator.dataset import build_dataset, iter_dataset, write_assets, write_dataset
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
@@ -39,6 +43,35 @@ class DatasetFileTest(unittest.TestCase):
         with self.subTest(dataset="assets"), tempfile.TemporaryDirectory() as tmp:
             write_assets(build_assets(ASSET_SEED), Path(tmp), ASSET_VERSION)
             assert_same_files(self, Path(tmp), DATA / "assets")
+
+    def test_streamed_files_equal_built_files(self):
+        for variant in ("control", "shifted"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                streamed, built = Path(tmp) / "streamed", Path(tmp) / "built"
+                write_dataset(iter_dataset(45, 55, 990010, variant), streamed, "trial-v1")
+                write_dataset(build_dataset(45, 55, 990010, variant), built, "trial-v1")
+                self.assertEqual(len(read(streamed / "contracts.csv")), 100)
+                assert_same_files(self, streamed, built)
+
+    def test_iter_dataset_yields_whole_contracts_in_order(self):
+        items = list(iter_dataset(45, 55, 990010, "control"))
+        self.assertEqual([p.policy_id for p, _, _ in items],
+                         [f"{i:012d}" for i in range(1, 101)])
+        for policy, events, txns in items:
+            self.assertEqual({e.policy_id for e in events}, {policy.policy_id})
+            self.assertLessEqual({t.event_id for t in txns}, {e.event_id for e in events})
+
+    def test_interrupted_write_cannot_be_closed(self):
+        # 다시 만들다 멈추면 앞부분만 새 파일이다. 전의 마감 목록이 남으면 그대로 마감된다
+        def broken():
+            yield from list(iter_dataset(9, 11, 990011, "control"))[:5]
+            raise RuntimeError("중단")
+        with tempfile.TemporaryDirectory() as tmp:
+            write_dataset(iter_dataset(9, 11, 990011, "control"), Path(tmp), "trial-v1")
+            with self.assertRaises(RuntimeError):
+                write_dataset(broken(), Path(tmp), "trial-v1")
+            with self.assertRaisesRegex(InputError, "closes.csv"):
+                run_closes(Path(tmp))
 
     def test_sizes(self):
         for name, count in (("dev100", 100), ("full1000-control", 1000),
@@ -76,6 +109,38 @@ class DatasetFileTest(unittest.TestCase):
         duration = (sum(a["book_value_krw"] * a["duration"] for a in bonds)
                     / sum(a["book_value_krw"] for a in bonds))
         self.assertTrue(10 <= duration <= 15, duration)
+
+
+class LargeDatasetTest(unittest.TestCase):
+    """10만 건 정의와 쓰는 방법. 납품 시드로는 만들지 않고 작은 정의로 시험한다."""
+
+    def test_large_definition(self):
+        self.assertEqual(generate.LARGE_DATASETS, (
+            ("full100k-control", 45_000, 55_000, 13200, "control", "full100k-control-v1"),
+            ("full100k-shifted", 45_000, 55_000, 13200, "shifted", "full100k-shifted-v1")))
+
+    def test_write_large_uses_given_folders(self):
+        small = (("small", 9, 11, 990011, "control", "small-v1"),)
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            data, results = Path(tmp) / "data", Path(tmp) / "results"
+            generate.write_large(small, data, results)
+            self.assertEqual(sorted(str(p.relative_to(tmp)) for p in Path(tmp).glob("*/*")),
+                             ["data/small", "results/small"])
+            self.assertEqual({p.name for p in (data / "small").iterdir()},
+                             {"contracts.csv", "coverages.csv", "events.csv",
+                              "transactions.csv", "closes.csv"})
+            self.assertEqual(len(read(data / "small" / "contracts.csv")), 20)
+            expected = Path(tmp) / "expected"
+            write_results(run_closes(data / "small"), expected)
+            assert_same_files(self, results / "small", expected)
+        self.assertFalse((DATA / "small").exists())
+        self.assertFalse((ROOT / "results" / "small").exists())
+
+    def test_large_option_writes_under_var(self):
+        with mock.patch.object(generate, "write_large") as write_large:
+            generate.main(["--large"])
+        write_large.assert_called_once_with(generate.LARGE_DATASETS, ROOT / "var" / "data",
+                                            ROOT / "var" / "results")
 
 
 class GeneratedCloseTest(unittest.TestCase):

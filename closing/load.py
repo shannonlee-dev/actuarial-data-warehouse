@@ -10,15 +10,17 @@
 
 규칙은 (이름, 대상 테이블, SQL 조건, 사유)의 목록이고, 적재 코드는 규칙 이름을 모른다.
 
-폴더·파일·데이터 행이 없을 때(추가 배치에 든 제목 줄뿐인 파일도 같다), 규칙이 다루지 않는 잘못된 값, 계약·사건이 어디에도 없는
-담보·거래는 격리하지 않고 `InputError`로 적재를 멈춘다.
+폴더·파일·데이터 행이 없을 때(추가 배치에 든 제목 줄뿐인 파일도 같다), 규칙이 다루지 않는
+잘못된 값, 계약·사건이 어디에도 없는 담보·거래는 격리하지 않고 `InputError`로 적재를 멈춘다.
+
+CSV와 staging은 한 줄씩 읽어 바로 쓴다. 10만 건의 원천 행을 메모리에 모두 올리지 않기 위해서다.
 """
 import csv
 import json
 import sqlite3
 from datetime import date
 from pathlib import Path
-from typing import NamedTuple, Sequence
+from typing import Iterator, NamedTuple, Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "sql" / "schema.sql"
@@ -148,40 +150,41 @@ RULES: list[Rule] = [
 
 
 def connect() -> sqlite3.Connection:
-    """새 메모리 DB에 schema.sql을 적용한다."""
-    db = sqlite3.connect(":memory:")
+    """새 임시 DB에 schema.sql을 적용한다. 커지면 디스크로 넘치고, 닫으면 지워진다."""
+    db = sqlite3.connect("")
     db.executescript(SCHEMA.read_text(encoding="utf-8"))
     return db
 
 
-def _read_csv(path: Path, expected: tuple, needs_rows: bool) -> list[dict]:
+def _read_csv(path: Path, expected: tuple, needs_rows: bool) -> Iterator[tuple]:
+    """데이터 행을 expected 열 순서의 값으로 하나씩 내준다. 빈 파일은 끝까지 읽고 나서 안다."""
     with open(path, encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         if tuple(reader.fieldnames or ()) != expected:
             raise InputError(f"{path}: 열이 {expected}가 아니다: {reader.fieldnames}")
-        rows = list(reader)
-    if needs_rows and not rows:
+        empty = True
+        for row in reader:
+            empty = False
+            yield tuple(row[c] for c in expected)
+    if needs_rows and empty:
         raise InputError(f"{path}: 데이터 행이 없다")
-    return rows
 
 
 def _stage(db, source: Source, path: Path, needs_rows: bool) -> None:
     if not path.exists():
         return
     columns = source.columns + META
-    rows = _read_csv(path, columns, needs_rows)
     db.executemany(
         f"INSERT INTO stg_{source.table} ({', '.join(columns)})"
         f" VALUES ({', '.join('?' * len(columns))})",
-        [tuple(r[c] for c in columns) for r in rows])
+        _read_csv(path, columns, needs_rows))
 
 
 def _load_closes(db, path: Path) -> None:
-    rows = _read_csv(path, CLOSE_COLUMNS, True)
     db.executemany(
         f"INSERT INTO closes ({', '.join(CLOSE_COLUMNS)})"
         f" VALUES ({', '.join('?' * len(CLOSE_COLUMNS))})",
-        [tuple(r[c] for c in CLOSE_COLUMNS) for r in rows])
+        _read_csv(path, CLOSE_COLUMNS, True))
 
 
 def _matches(db, rule: Rule, stg_id: int) -> bool:
@@ -250,7 +253,8 @@ def _process(db, source: Source, after_stg_id: int) -> None:
         f"SELECT * FROM stg_{source.table} WHERE stg_id > ? ORDER BY {source.order}",
         (after_stg_id,))
     names = [d[0] for d in cursor.description]
-    for values in cursor.fetchall():
+    # 읽는 동안 staging은 바뀌지 않는다. 통과·격리·재전송 테이블에만 쓰고, 커밋은 적재 끝에 한다
+    for values in cursor:
         record = dict(zip(names, values))
         hit = next((r for r in rules if _matches(db, r, record["stg_id"])), None)
         if hit is None:

@@ -282,7 +282,7 @@ def _handoff(db, closes_: Sequence[Close]) -> list[tuple]:
 
 
 def run_closes(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> CloseRun:
-    """새 메모리 DB에 적재하고 마감 목록의 모든 마감을 실행한다."""
+    """새 임시 DB에 적재하고 마감 목록의 모든 마감을 실행한다."""
     db = connect()
     try:
         load(db, Path(dataset_dir), [Path(b) for b in extra_batches])

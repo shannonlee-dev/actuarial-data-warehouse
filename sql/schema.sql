@@ -71,7 +71,9 @@ CREATE TABLE events (
     as_of_date TEXT NOT NULL, source_system TEXT NOT NULL, load_batch_id TEXT NOT NULL,
     created_at TEXT NOT NULL, data_version TEXT NOT NULL
 );
--- 사건 규칙(event_after_death, premium_after_maturity)이 행마다 계약별 사망·만기를 찾는다.
+-- 사건 규칙이 행마다 그 계약의 사망·만기·해약·실효·부활을 찾는다(event_after_death,
+-- premium_after_maturity, event_after_termination, reinstatement_without_lapse,
+-- event_while_lapsed).
 -- 이 색인이 없으면 적재가 사건 수의 제곱에 비례한다.
 CREATE INDEX events_policy_type ON events (policy_id, event_type);
 
