@@ -6,10 +6,12 @@ import ast
 import csv
 import re
 import unittest
+from datetime import date
 from pathlib import Path
 from urllib.parse import unquote
 
 from closing.load import META
+from generator.calendar import due_date
 
 ROOT = Path(__file__).resolve().parents[1]
 DICTIONARY = ROOT / "docs" / "data-dictionary.md"
@@ -17,8 +19,6 @@ PARAMS = ROOT / "generator" / "params.py"
 SOURCE_DIRS = ("fixed20", "errors/B-ERR", "dev100", "full1000-control", "full1000-shifted",
                "assets")
 LABELS = ("관측", "계산", "가정")
-# 설계가 고른 값인데 params.py 주석은 '관측'이다. 사전에는 '가정'으로 적는다.
-DESIGN_CHOICES = {"WINDOW_START", "WINDOW_END", "PRODUCT_LAUNCH", "VALUATION_DATES"}
 
 
 def header(path):
@@ -101,8 +101,37 @@ class DictionaryTest(unittest.TestCase):
         for name, label in expected.items():
             with self.subTest(param=name):
                 self.assertIn(name, documented)
-                want = "가정" if name in DESIGN_CHOICES else label
-                self.assertIn(want, documented[name])
+                self.assertIn(label, documented[name])
+
+
+class DecisionMonthRuleTest(unittest.TestCase):
+    """사전에 적은 회차 규칙을 handoff_events.csv만으로 계산해 사전의 수와 맞춘다."""
+
+    def count(self, folder):
+        inside = total = 0
+        with open(ROOT / "results" / folder / "handoff_events.csv", encoding="utf-8",
+                  newline="") as f:
+            for r in csv.DictReader(f):
+                if r["event_type"] not in ("lapse", "surrender"):
+                    continue
+                issue, on = (date.fromisoformat(r[c]) for c in ("issue_date", "event_date"))
+                n = (on.year * 12 + on.month) - (issue.year * 12 + issue.month)
+                if r["event_type"] == "lapse":
+                    k = n - 2
+                else:
+                    k = n + 1 if due_date(issue, n + 1) <= on else n
+                if 13 <= k <= 24:
+                    total += 1
+                    inside += date(2023, 7, 1) <= due_date(issue, k) <= date(2025, 6, 30)
+        return inside, total
+
+    def test_counts_in_dictionary(self):
+        control, shifted = self.count("full1000-control"), self.count("full1000-shifted")
+        self.assertEqual((control, shifted), ((35, 107), (40, 112)))
+        table = [row for row in rows(DICTIONARY.read_text(encoding="utf-8"))
+                 if row[0] == "결정된 회차(위 규칙)"]
+        self.assertEqual([row[2:] for row in table],
+                         [[f"{a}건", f"{b}건"] for a, b in zip(control, shifted)])
 
 
 class ReadmeTest(unittest.TestCase):
