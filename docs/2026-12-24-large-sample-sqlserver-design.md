@@ -154,7 +154,7 @@ README(실행 방법, 남은 범위, 완료 기준의 한계), `warehouse.md`, �
 
 - 전체 시험이 통과하고 상위 폴더의 `make check`가 통과한다.
 - 기존 데이터와 결과 파일의 `git diff`가 비어 있다.
-- `generate.py --large`를 다시 돌리면 해시가 모두 맞는다.
+- `generate.py --large`를 다시 돌려도 새로 쓴 해시 파일과 마감 요약이 커밋된 것과 같다(`git diff`로 확인한다).
 - `sqlserver.py verify`가 5.5절의 대조 범위에서 모두 같다고 나온다.
 - 10만 건 비교표에 모든 판정을 결과 그대로 싣는다.
 

@@ -3,8 +3,11 @@
     python3 generate.py
     python3 generate.py --large     # 10만 건 두 벌만 var/data/, var/results/에 쓴다
 
-10만 건은 원천만 한 벌에 약 850MB라 저장소에 넣지 않는다. 대신 원천의 해시(data/full100k.sha256)와
-마감 요약 4개(results/full100k-*/)를 저장소에 쓴다. 다시 만들어도 이 파일들은 바뀌지 않아야 한다.
+10만 건은 원천만 한 벌에 약 880MB라 저장소에 넣지 않는다. 대신 원천의 해시(data/full100k.sha256)와
+마감 요약 4개(results/full100k-*/)를 저장소에 쓴다. 다시 만들면 이 파일들도 새로 쓰므로, 같은 결과인지는
+커밋된 것과 비교해서 확인한다.
+
+    git diff --exit-code -- data/full100k.sha256 results/full100k-control results/full100k-shifted
 """
 import argparse
 import hashlib
@@ -53,7 +56,8 @@ def _sha256(path: Path) -> str:
 def publish_large(datasets, root: Path) -> None:
     """root/var에 만든 큰 데이터셋의 원천 해시와 마감 요약을 저장소에 넣을 자리에 쓴다.
 
-    해시 파일은 root에서 `sha256sum -c data/full100k.sha256`으로 확인할 수 있는 형식이다.
+    해시 파일은 `sha256sum -c`가 읽는 형식이다. 방금 새로 쓴 해시이므로 그 명령은 var/의 파일이
+    그 뒤로 바뀌지 않았는지만 알려 준다. 전에 납품한 것과 같은지는 git diff로 본다.
     """
     names = [name for name, *_ in datasets]
     paths = sorted(p for name in names for p in (root / "var" / "data" / name).glob("*.csv"))

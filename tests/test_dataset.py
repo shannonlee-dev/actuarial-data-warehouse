@@ -71,6 +71,15 @@ class DatasetFileTest(unittest.TestCase):
                 write_dataset(ds, Path(tmp), "trial-v1")
             self.assertFalse((Path(tmp) / "closes.csv").exists())
 
+    def test_transaction_without_its_event_stops(self):
+        ds = build_dataset(9, 11, 990011, "control")
+        gone = ds.txns[4].event_id
+        ds.events = [e for e in ds.events if e.event_id != gone]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, gone):
+                write_dataset(ds, Path(tmp), "trial-v1")
+            self.assertFalse((Path(tmp) / "closes.csv").exists())
+
     def test_interrupted_write_cannot_be_closed(self):
         # 다시 만들다 멈추면 앞부분만 새 파일이다. 전의 마감 목록이 남으면 그대로 마감된다
         def broken():
