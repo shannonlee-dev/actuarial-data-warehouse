@@ -108,7 +108,7 @@ class DecisionMonthRuleTest(unittest.TestCase):
     """사전에 적은 회차 규칙을 handoff_events.csv만으로 계산해 사전의 수와 맞춘다."""
 
     def count(self, folder):
-        inside = total = 0
+        inside = total = observed = 0
         with open(ROOT / "results" / folder / "handoff_events.csv", encoding="utf-8",
                   newline="") as f:
             for r in csv.DictReader(f):
@@ -123,15 +123,17 @@ class DecisionMonthRuleTest(unittest.TestCase):
                 if 13 <= k <= 24:
                     total += 1
                     inside += date(2023, 7, 1) <= due_date(issue, k) <= date(2025, 6, 30)
-        return inside, total
+                    observed += due_date(issue, k) >= date(2020, 7, 1)
+        return inside, total, observed
 
     def test_counts_in_dictionary(self):
         control, shifted = self.count("full1000-control"), self.count("full1000-shifted")
-        self.assertEqual((control, shifted), ((35, 107), (40, 112)))
-        table = [row for row in rows(DICTIONARY.read_text(encoding="utf-8"))
-                 if row[0] == "결정된 회차(위 규칙)"]
+        self.assertEqual((control, shifted), ((35, 107, 103), (40, 112, 108)))
+        text = DICTIONARY.read_text(encoding="utf-8")
+        table = [row for row in rows(text) if row[0] == "결정된 회차(위 규칙)"]
         self.assertEqual([row[2:] for row in table],
-                         [[f"{a}건", f"{b}건"] for a, b in zip(control, shifted)])
+                         [[f"{a}건", f"{b}건"] for a, b in zip(control[:2], shifted[:2])])
+        self.assertIn(f"대조 {control[2]}건, 변화 {shifted[2]}건", text)
 
 
 class ReadmeTest(unittest.TestCase):
