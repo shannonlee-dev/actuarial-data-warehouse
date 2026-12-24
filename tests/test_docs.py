@@ -16,6 +16,7 @@ from urllib.parse import unquote
 import close
 import generate
 import sqlserver
+from closing.close import run_closes
 from closing.load import META, RULES
 from generator import params
 from generator.calendar import due_date
@@ -324,6 +325,10 @@ class CommittedNumbersTest(unittest.TestCase):
     def test_quarantine_counts(self):
         for text in (self.readme, self.performance):
             self.assertEqual(set(re.findall(r"규칙 (\d+)개", text)), {str(len(RULES))})
+        tests = re.findall(r"`(test_\w+)`", self.performance)
+        self.assertEqual(len(tests), 2)
+        for name in tests:
+            self.assertIn(f"def {name}(", (ROOT / "tests" / "test_load.py").read_text("utf-8"))
         counts = []
         for folder in ("fixed20-with-errors", "fixed20-with-history-errors"):
             last = read_result(folder, "close_summary.csv")[-1]
@@ -346,6 +351,28 @@ class CommittedNumbersTest(unittest.TestCase):
         shown = re.findall(r"\(([−+])([\d,]+)원\)", self.readme)
         self.assertEqual(sorted(int(n.replace(",", "")) * (1 if sign == "+" else -1)
                                 for sign, n in shown), changes)
+
+    def test_rerun_with_an_early_batch_changes_the_first_close(self):
+        """사전의 예. 적재 시각이 1차 마감보다 이른 해약을 더하면 1차 마감본도 바뀐다."""
+        text = sections(self.dictionary)["마감본이 보존되는 범위"]
+        day = re.search(r"A 계약의 ([\d-]+) 해약", text).group(1)
+        loaded_at = re.search(r"적재 시각 `([^`]+)`", text).group(1)
+        with open(ROOT / "data" / "fixed20" / "events.csv", encoding="utf-8", newline="") as f:
+            event = {**next(csv.DictReader(f)), "event_id": "A-9001", "policy_id": "A",
+                     "event_type": "surrender", "event_date": day, "loaded_at": loaded_at}
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(Path(tmp) / "events.csv", "w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, event)
+                writer.writeheader()
+                writer.writerow(event)
+            runs = [run_closes(ROOT / "data" / "fixed20", batches) for batches in ((), [tmp])]
+        before, after = ({r["close_id"]: r for r in run.summary}["2025-06-30-initial"]
+                         for run in runs)
+        self.assertLess(loaded_at, before["cutoff_at"])
+        self.assertEqual(after["status"], "확정")
+        self.assertIn(f"유지 계약이 {before['in_force']}건에서 {after['in_force']}건으로, 월보험료가"
+                      f" {before['paying_premium_krw']:,}원에서"
+                      f" {after['paying_premium_krw']:,}원으로", text)
 
     def test_error_batches(self):
         last = read_result("fixed20-with-errors", "close_summary.csv")[-1]
@@ -373,7 +400,11 @@ class CommittedNumbersTest(unittest.TestCase):
         window = f"{start.year}년 {start.month}월~{end.year}년 {end.month}월의 {months}"
         for words in (window, f"이 기간에 든 {months}", "계약과 난수가 같아"):
             self.assertIn(words, row)
-        self.assertIn(window, (ROOT / "warehouse.md").read_text(encoding="utf-8"))
+        # 명세의 요구는 그대로 두고, 만든 표본의 기간은 그 아래 현재 상태에 적는다
+        lines = (ROOT / "warehouse.md").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line[:5] for line in lines if window in line], ["위 5번의"])
+        self.assertIn(f" {months} 해지율이 변한 표본과 변화 없는 표본을 구분한다.",
+                      next(line for line in lines if line.startswith("5. ")))
         self.assertIn(f"계약과 난수가 같고, {start}~{end}의 {months} 해지율만", self.performance)
         control = self.found(r"종료 수 — 합계\(대조 표본\) \| ([\d,]+)건")
         counts = [line for line in self.dictionary.splitlines() if f"대조 {control}건" in line]

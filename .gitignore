@@ -8,3 +8,6 @@ __pycache__/
 .ruff_cache/
 var/
 *.log
+# 10만 건을 --out 없이 마감했을 때 생기는 큰 파일(한 벌에 약 560MB)
+results/full100k-*/handoff_events.csv
+results/full100k-*/snapshot_*.csv

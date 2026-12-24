@@ -220,7 +220,13 @@ python3 compare.py --large
 
 ## 마감 결과
 
-`python3 close.py <데이터셋 폴더>`가 `results/<데이터셋>/`에 쓴다. 10만 건은 `python3 generate.py --large`가 `var/results/<데이터셋>/`에 모두 쓰고, 작은 파일 네 개만 `results/<데이터셋>/`에 복사한다. **10만 건을 직접 마감할 때는 `--out`을 꼭 붙인다.** `python3 close.py var/data/full100k-control --out var/results/full100k-control`처럼 실행한다. `--out`을 빼면 git이 추적하는 `results/full100k-control/`에 약 545MB인 `handoff_events.csv`와 계약별 스냅샷까지 쓴다. 고정 표본에 오류 배치를 붙여 실행한 결과는 `B-ERR`이 `results/fixed20-with-errors/`, `B-HIST`가 `results/fixed20-with-history-errors/`에 있다. `B-HIST`는 `python3 close.py data/fixed20 --with data/errors/B-HIST --out results/fixed20-with-history-errors`로 실행한다. `--out`을 빼면 `B-ERR` 결과를 덮어쓴다. 여기의 값은 모두 원천에서 계산한 것이라 구분 칸을 두지 않는다.
+`python3 close.py <데이터셋 폴더>`가 `results/<데이터셋>/`에 쓴다. 10만 건은 `python3 generate.py --large`가 `var/results/<데이터셋>/`에 모두 쓰고, 작은 파일 네 개만 `results/<데이터셋>/`에 복사한다. **10만 건을 직접 마감할 때는 `--out`을 꼭 붙인다.** `python3 close.py var/data/full100k-control --out var/results/full100k-control`처럼 실행한다. `--out`을 빼면 `results/full100k-control/`에 약 545MB인 `handoff_events.csv`와 계약별 스냅샷까지 쓴다. 이 큰 파일들은 실수로 커밋되지 않게 `.gitignore`에 넣어 두었다. 고정 표본에 오류 배치를 붙여 실행한 결과는 `B-ERR`이 `results/fixed20-with-errors/`, `B-HIST`가 `results/fixed20-with-history-errors/`에 있다. `B-HIST`는 `python3 close.py data/fixed20 --with data/errors/B-HIST --out results/fixed20-with-history-errors`로 실행한다. `--out`을 빼면 `B-ERR` 결과를 덮어쓴다. 여기의 값은 모두 원천에서 계산한 것이라 구분 칸을 두지 않는다.
+
+### 마감본이 보존되는 범위
+
+**마감본은 한 번의 실행 안에서만 보존된다.** 한 실행 안에서는 재마감이 1차 마감본을 고치지 않는다. 그러나 실행할 때마다 모든 마감을 원천에서 다시 만든다. 그래서 적재 시각이 1차 마감보다 이른 배치를 더해 다시 실행하면 1차 마감본도 바뀐다. SQL Server도 실행할 때마다 데이터베이스를 새로 만들므로 같다.
+
+예를 들어 고정 표본에 A 계약의 2025-06-20 해약을 적재 시각 `2025-06-21T07:00:00+09:00`로 적은 배치를 더해 보았다. `2025-06-30-initial`의 유지 계약이 11건에서 10건으로, 월보험료가 170,400원에서 160,400원으로 바뀐다. 경고는 나오지 않고 상태도 `확정`이다. 앞서 확정한 숫자를 지키려면 그때의 결과 폴더를 따로 보관하고 새 결과와 비교해야 한다.
 
 ### SQL Server로 마감할 때
 
@@ -337,9 +343,13 @@ SQLite와 다른 점은 다음과 같다. 멈출 때는 값을 말없이 자르�
 - 규칙에 걸리지 않은 행의 키(`policy_id`, `coverage_id`, `event_id`, `item`)가 비어 있거나 빈칸뿐이다.
 - 성별·담보·사건 종류·사망 원인·거래 항목에 허용하지 않는 코드가 있거나, 필수값이 비어 있거나, 날짜가 달력에 없다(예: 2025-02-31).
 - `closes.csv`에 빈 값, `initial`·`reclose`가 아닌 `close_type`, 달력에 없는 날짜, 형식이 다른 `cutoff_at`, 두 번 나온 `close_id`가 있다. 날짜는 `YYYY-MM-DD`, `cutoff_at`은 `YYYY-MM-DDTHH:MM:SS+09:00` 모양이어야 한다. `+00:00`처럼 다른 시간대를 적으면 한국 시각으로 바꿔 쓴다.
+- `closes.csv`의 `observation_start`가 두 가지 이상이다.
+- `closes.csv`에서 재마감이 있는 평가일에 1차 마감이 둘 이상이다. 어느 것과 비교할지 정할 수 없다.
 - 담보의 계약, 거래의 사건이 통과한 행에도 격리된 행에도 없다.
 
-SQL Server로 마감해도 같은 경우에 멈춘다. SQL Server만 멈추는 입력은 [SQL Server로 마감할 때](#sql-server로-마감할-때)에 적었다.
+`close.py`는 입력이 맞아도 결과 폴더에 쓸 수 없거나 디스크가 차면 멈춘다. 쓰는 도중에 멈추면 폴더에 새 파일과 이전 파일이 섞여 남을 수 있으니 다시 실행한다. 멈춘 까닭은 한 줄로 알리고 종료 코드는 1이다.
+
+SQL Server로 마감해도 같은 입력에서 멈춘다. SQL Server만 멈추는 입력은 [SQL Server로 마감할 때](#sql-server로-마감할-때)에 적었다.
 
 같은 키로 먼저 통과한 행이 없는 계약이나 사건이 격리되면, 그 계약의 담보나 그 사건의 거래는 버리지 않고 통과로 센다. 마감은 `보류`가 되고 결과는 나온다. 이런 담보와 거래는 유지 계약 수, 월보험료 합, `handoff_events.csv`에 들어가지 않는다. 격리된 계약의 사건도 계약이 없는 것으로 보아(`unknown_policy_id`) 함께 격리하기 때문이다. 사건만 격리되면 그 사건이 없었던 것으로 계약 상태를 정한다. 예를 들어 해약이 격리된 계약은 유지로 남는다. 속성이 바뀐 재적재나 중복 사건은 먼저 통과한 행이 그대로 쓰인다.
 
