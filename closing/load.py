@@ -6,19 +6,21 @@
    걸리지 않으면 형을 바꿔 통과 테이블에 넣는다. 규칙은 그때까지 통과한 행을 기준으로
    판단한다. 그래서 정상인 두 사건도 거꾸로 도착하면(부활이 먼저, 실효가 나중) 앞의 것이
    격리될 수 있다.
-3. `closes.csv`는 통제 파일이라 검사 없이 `closes`에 넣는다(데이터셋 폴더의 것만).
+3. `closes.csv`는 통제 파일이라 격리하지 않는다. 행마다 값을 검사해 하나라도 잘못되었으면
+   멈추고, 아니면 `closes`에 넣는다(데이터셋 폴더의 것만).
 
 규칙은 (이름, 대상 테이블, SQL 조건, 사유)의 목록이고, 적재 코드는 규칙 이름을 모른다.
 
-폴더·파일·데이터 행이 없을 때(추가 배치에 든 제목 줄뿐인 파일도 같다), 규칙이 다루지 않는
-잘못된 값, 계약·사건이 어디에도 없는 담보·거래는 격리하지 않고 `InputError`로 적재를 멈춘다.
+폴더·파일·데이터 행이 없거나(추가 배치에 든 제목 줄뿐인 파일도 같다) 파일을 읽지 못할 때,
+열 수가 제목 줄과 다른 행, 규칙이 다루지 않는 잘못된 값, 빈 키, 계약·사건이 어디에도 없는
+담보·거래는 격리하지 않고 `InputError`로 적재를 멈춘다. 열 수는 규칙보다 먼저 본다.
 
 CSV와 staging은 한 줄씩 읽어 바로 쓴다. 10만 건의 원천 행을 메모리에 모두 올리지 않기 위해서다.
 """
 import csv
 import json
 import sqlite3
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, NamedTuple, Sequence
 
@@ -26,6 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SCHEMA = ROOT / "sql" / "schema.sql"
 
 META = ("as_of_date", "source_system", "load_batch_id", "created_at", "data_version")
+KST = timezone(timedelta(hours=9))
 CLOSE_COLUMNS = ("close_id", "as_of_date", "close_type", "cutoff_at", "data_version",
                  "observation_start")
 
@@ -156,16 +159,32 @@ def connect() -> sqlite3.Connection:
     return db
 
 
+def _cannot_read(path, error: Exception) -> InputError:
+    return InputError(f"{path}: 읽지 못한다({error})")
+
+
 def _read_csv(path: Path, expected: tuple, needs_rows: bool) -> Iterator[tuple]:
-    """데이터 행을 expected 열 순서의 값으로 하나씩 내준다. 빈 파일은 끝까지 읽고 나서 안다."""
-    with open(path, encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        if tuple(reader.fieldnames or ()) != expected:
-            raise InputError(f"{path}: 열이 {expected}가 아니다: {reader.fieldnames}")
-        empty = True
-        for row in reader:
-            empty = False
-            yield tuple(row[c] for c in expected)
+    """데이터 행을 expected 열 순서의 값으로 하나씩 내준다. 빈 파일은 끝까지 읽고 나서 안다.
+
+    열 수가 제목 줄과 다른 행은 어느 칸이 빠졌거나 남는지 알 수 없으므로 격리하지 않고 멈춘다.
+    """
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            reader = csv.reader(f)
+            header = next(reader, [])
+            if tuple(header) != expected:
+                raise InputError(f"{path}: 열이 {expected}가 아니다: {header}")
+            empty = True
+            for row in reader:
+                if not row:         # 빈 줄
+                    continue
+                if len(row) != len(expected):
+                    raise InputError(f"{path} {reader.line_num}번째 줄: 열이 {len(expected)}개가"
+                                     f" 아니라 {len(row)}개다")
+                empty = False
+                yield tuple(row)
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise _cannot_read(path, e) from e
     if needs_rows and empty:
         raise InputError(f"{path}: 데이터 행이 없다")
 
@@ -180,11 +199,49 @@ def _stage(db, source: Source, path: Path, needs_rows: bool) -> None:
         _read_csv(path, columns, needs_rows))
 
 
+def _is_blank(value: str) -> bool:
+    """비었거나 빈칸뿐인가. 종료코드 결측 규칙과 같은 기준이다."""
+    return not value.strip(" ")
+
+
+def _is_cutoff(value: str) -> bool:
+    """`YYYY-MM-DDTHH:MM:SS+09:00` 모양이고 한국 시각으로 바꿀 수 있는가. 시간대는 달라도 된다."""
+    try:
+        moment = datetime.fromisoformat(value)
+        if moment.tzinfo is None or moment.isoformat(timespec="seconds") != value:
+            return False
+        moment.astimezone(KST)
+        return True
+    except (ValueError, OverflowError):
+        return False
+
+
+def _checked_closes(path: Path) -> Iterator[tuple]:
+    seen = set()
+    for row in _read_csv(path, CLOSE_COLUMNS, True):
+        close = dict(zip(CLOSE_COLUMNS, row))
+        bad = next((c for c in CLOSE_COLUMNS if _is_blank(close[c])), None)
+        if bad is None and close["close_type"] not in ("initial", "reclose"):
+            bad = "close_type"
+        if bad is None:
+            bad = next((c for c in ("as_of_date", "observation_start")
+                        if not _is_date(close[c])), None)
+        if bad is None and not _is_cutoff(close["cutoff_at"]):
+            bad = "cutoff_at"
+        if bad is not None:
+            raise InputError(f"{path} {close['close_id']}: {bad}의 값 '{close[bad]}'은 비어 있거나"
+                             " 허용하지 않는 값이다")
+        if close["close_id"] in seen:
+            raise InputError(f"{path} {close['close_id']}: 같은 close_id가 둘 이상 있다")
+        seen.add(close["close_id"])
+        yield row
+
+
 def _load_closes(db, path: Path) -> None:
     db.executemany(
         f"INSERT INTO closes ({', '.join(CLOSE_COLUMNS)})"
         f" VALUES ({', '.join('?' * len(CLOSE_COLUMNS))})",
-        _read_csv(path, CLOSE_COLUMNS, True))
+        _checked_closes(path))
 
 
 def _matches(db, rule: Rule, stg_id: int) -> bool:
@@ -215,6 +272,10 @@ def _is_date(value: str) -> bool:
 
 def _accept(db, source: Source, record: dict) -> None:
     """통과 테이블에 넣는다. 같은 키의 행이 이미 있으면 같은 내용일 때만 재전송으로 센다."""
+    for column in source.key:
+        if _is_blank(record[column]):
+            raise InputError(f"{source.table}.csv(배치 {record['load_batch_id']}, stg_id="
+                             f"{record['stg_id']}): 키 {column}이 비어 있다")
     for column in source.dates:
         if not _is_date(record[column]):
             raise InputError(f"{source.table} {_row_key(source, record)}: {column}"
@@ -305,7 +366,10 @@ def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path
     남기지 않는다.
     """
     dirs = [Path(dataset_dir), *(Path(d) for d in extra_batches)]
-    _check_files(dirs[0], dirs[1:])
+    try:
+        _check_files(dirs[0], dirs[1:])
+    except OSError as e:
+        raise _cannot_read(e.filename, e) from e
     with db:
         starts = {s.table: db.execute(f"SELECT COALESCE(MAX(stg_id), 0) FROM stg_{s.table}")
                   .fetchone()[0] for s in SOURCES}

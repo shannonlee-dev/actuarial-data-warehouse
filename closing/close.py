@@ -10,15 +10,14 @@
 """
 import csv
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from pathlib import Path
 from typing import NamedTuple, Sequence
 
-from closing.load import SOURCES, InputError, connect, load
+from closing.load import KST, SOURCES, InputError, connect, load
 
 ROOT = Path(__file__).resolve().parent.parent
 STATUS_SQL = ROOT / "sql" / "status.sql"
-KST = timezone(timedelta(hours=9))
 
 MOVEMENTS = ("opening", "prior_correction", "new", "reinstatement", "surrender", "lapse",
              "death", "maturity", "paid_up", "closing")

@@ -1,4 +1,5 @@
 import csv
+import os
 import shutil
 import tempfile
 import unittest
@@ -334,6 +335,110 @@ class InputTests(unittest.TestCase):
                 self.assert_stops(table, column, value)
                 (self.dataset / f"{table}.csv").write_bytes(original)
 
+    def rewrite(self, table, change):
+        """<table>.csv를 원본에 change(텍스트)를 적용한 것으로 바꾼다."""
+        text = (FIXED20 / f"{table}.csv").read_text(encoding="utf-8")
+        (self.dataset / f"{table}.csv").write_text(change(text), encoding="utf-8", newline="")
+
+    def test_wrong_number_of_fields(self):
+        for table in ("contracts", "coverages", "events", "transactions", "closes"):
+            for name, change in (("남는 열", lambda line: line + ",남음"),
+                                 ("모자란 열", lambda line: line.rsplit(",", 1)[0])):
+                with self.subTest(table=table, case=name):
+                    def change_third(text):
+                        lines = text.split("\n")
+                        lines[2] = change(lines[2])
+                        return "\n".join(lines)
+                    self.rewrite(table, change_third)
+                    self.assert_stops(f"{self.dataset}/{table}.csv", "3번째 줄")
+                    self.rewrite(table, str)
+
+    def test_wrong_number_of_fields_stops_even_if_a_rule_holds_the_row(self):
+        # 덧붙인 행은 중복 사건 키라 열 수만 맞으면 격리된다
+        first = (FIXED20 / "events.csv").read_text(encoding="utf-8").splitlines()[1]
+        self.rewrite("events", lambda text: text + first + "\n")
+        load(self.db, self.dataset)
+        self.assertEqual(self.db.execute("SELECT rule FROM quarantine").fetchall(),
+                         [("duplicate_event_id",)])
+        for line in (first + ",남음", first.rsplit(",", 1)[0]):
+            with self.subTest(line=line):
+                self.rewrite("events", lambda text: text + line + "\n")
+                self.assert_stops("events.csv", "번째 줄")
+
+    def test_blank_keys(self):
+        for table, column in (("contracts", "policy_id"), ("coverages", "policy_id"),
+                              ("coverages", "coverage_id"), ("events", "event_id"),
+                              ("transactions", "event_id"), ("transactions", "item")):
+            for blank in ("", "  "):
+                with self.subTest(table=table, column=column, blank=blank):
+                    self.edit(self.dataset, table, lambda rows: rows[-1].update({column: blank}))
+                    self.assert_stops(f"{table}.csv", column)
+                    self.rewrite(table, str)
+
+    def test_blank_key_on_a_held_row_is_quarantined(self):
+        self.edit(self.dataset, "events",
+                  lambda rows: rows.append({**rows[0], "event_id": "", "event_type": ""}))
+        self.edit(self.dataset, "contracts",
+                  lambda rows: rows.append({**rows[0], "policy_id": "", "sum_insured_krw": "0"}))
+        load(self.db, self.dataset)
+        self.assertEqual(self.db.execute("SELECT row_key, rule FROM quarantine").fetchall(),
+                         [("stg_id=21", "zero_sum_insured"), ("stg_id=35", "missing_event_type")])
+
+    def test_bad_closes(self):
+        good = "x,2025-06-30,reclose,2025-07-03T18:00:00+09:00,v1,2024-10-01"
+        names = ("close_id", "as_of_date", "close_type", "cutoff_at", "data_version",
+                 "observation_start")
+        cases = [(n, i, blank) for i, n in enumerate(names) for blank in ("", " ")]
+        cases += [("close_type", 2, "final"), ("close_type", 2, "initial "),
+                  ("as_of_date", 1, "2025-06-31"), ("as_of_date", 1, "20250630"),
+                  ("observation_start", 5, "2024-13-01"), ("close_id", 0, "2024-12-31-initial")]
+        cases += [("cutoff_at", 3, value) for value in (
+            "2025-07-03", "2025-07-03T18:00:00", "2025-07-03 18:00:00+09:00",
+            "2025-06-31T18:00:00+09:00", "2025-07-03T24:00:00+09:00", "2025-07-03T18:00:00Z",
+            "2025-07-03T18:00:00+24:00", "2025-07-03T18:00:00-00:00", "내일",
+            "0001-01-01T00:00:00+09:00")]
+        for column, index, value in cases:
+            with self.subTest(column=column, value=value):
+                row = good.split(",")
+                row[index] = value
+                self.rewrite("closes", lambda text: text + ",".join(row) + "\n")
+                self.assert_stops(f"{self.dataset}/closes.csv", column)
+
+    def test_cutoff_with_another_offset_still_loads(self):
+        expected = run_closes(FIXED20).summary
+        self.rewrite("closes", lambda text: text.replace("T18:00:00+09:00", "T04:30:00-04:30"))
+        self.assertEqual(run_closes(self.dataset).summary, expected)
+
+    def test_unreadable_files(self):
+        def not_utf8(path):
+            path.write_bytes(path.read_bytes() + b"\xff\n")
+
+        def huge_field(path):
+            with open(path, "a", encoding="utf-8") as f:
+                f.write("x" * (csv.field_size_limit() + 1) + "\n")
+
+        def no_permission(path):
+            path.chmod(0)
+
+        for table in ("contracts", "coverages", "events", "transactions", "closes"):
+            for spoil in (not_utf8, huge_field, no_permission):
+                if spoil is no_permission and os.geteuid() == 0:
+                    continue            # root는 권한이 없어도 읽는다
+                with self.subTest(table=table, case=spoil.__name__):
+                    spoil(self.dataset / f"{table}.csv")
+                    self.assert_stops(f"{self.dataset}/{table}.csv")
+                    (self.dataset / f"{table}.csv").unlink()
+                    self.rewrite(table, str)
+
+    def test_unreadable_folders(self):
+        batch = self.resend("events", event_type="")
+        (batch / "contracts.csv").mkdir()
+        self.assert_stops(f"{batch}/contracts.csv", batches=[batch])
+        if os.geteuid() != 0:
+            self.dataset.chmod(0)
+            self.addCleanup(self.dataset.chmod, 0o755)
+            self.assert_stops(str(self.dataset))
+
     def test_failed_load_leaves_no_rows(self):
         # 한 줄씩 읽고 쓰므로, 끝쪽에서 멈출 때는 앞의 행이 이미 DB에 들어가 있다
         with self.subTest(cache="기본"):
@@ -353,6 +458,8 @@ class InputTests(unittest.TestCase):
                 ("events", lambda rows: rows[-1].update(cause="unknown"), "cause"),
                 ("transactions", lambda rows: rows[-1].update(item="unknown"), "item"),
                 ("transactions", lambda rows: rows[-1].update(event_id="없음-0001"), "없음-0001"),
+                ("contracts", lambda rows: rows[-1].update(policy_id=""), "policy_id"),
+                ("closes", lambda rows: rows[-1].update(cutoff_at="내일"), "cutoff_at"),
                 ("closes", lambda rows: rows.clear(), "데이터 행이 없다")):
             with self.subTest(table=table, word=word):
                 original = (self.dataset / f"{table}.csv").read_bytes()

@@ -280,6 +280,16 @@ class CliTests(unittest.TestCase):
         (dataset / "events.csv").unlink()
         self.assert_fails([dataset], "events.csv")
 
+    def test_bad_files_are_told_in_one_line(self):
+        dataset = self.root / "data" / "fixed20"
+        for name, extra in (("closes.csv", b"x,,final,,,\n"), ("events.csv", b"\xff\n")):
+            with self.subTest(file=name):
+                shutil.copytree(FIXED20, dataset)
+                with open(dataset / name, "ab") as f:
+                    f.write(extra)
+                self.assert_fails([dataset], str(dataset / name))
+                shutil.rmtree(dataset)
+
 
 class RunTests(unittest.TestCase):
     def test_rerun_is_identical(self):
