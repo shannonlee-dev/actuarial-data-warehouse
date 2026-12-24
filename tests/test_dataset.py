@@ -61,6 +61,15 @@ class DatasetFileTest(unittest.TestCase):
             self.assertEqual({e.policy_id for e in events}, {policy.policy_id})
             self.assertLessEqual({t.event_id for t in txns}, {e.event_id for e in events})
 
+    def test_rows_without_their_contract_are_not_dropped(self):
+        # 계약이 빠진 사건·거래를 조용히 버리면 파일만 봐서는 알 수 없다
+        ds = build_dataset(9, 11, 990011, "control")
+        gone = ds.policies.pop(4).policy_id
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, gone):
+                write_dataset(ds, Path(tmp), "trial-v1")
+            self.assertFalse((Path(tmp) / "closes.csv").exists())
+
     def test_interrupted_write_cannot_be_closed(self):
         # 다시 만들다 멈추면 앞부분만 새 파일이다. 전의 마감 목록이 남으면 그대로 마감된다
         def broken():
@@ -135,6 +144,22 @@ class LargeDatasetTest(unittest.TestCase):
             assert_same_files(self, results / "small", expected)
         self.assertFalse((DATA / "small").exists())
         self.assertFalse((ROOT / "results" / "small").exists())
+
+    def test_progress_is_printed_before_each_step(self):
+        # 10만 건은 단계마다 몇 분씩 걸린다. 일을 시작하기 전에 한 줄씩 알린다
+        small = tuple((name, 9, 11, 990011, variant, f"{name}-v1")
+                      for name, variant in (("one", "control"), ("two", "shifted")))
+        seen = []
+        out = io.StringIO()
+
+        def spy(step):
+            return lambda *a, **k: seen.append((step, len(out.getvalue().splitlines())))
+        with (mock.patch.object(generate, "write_dataset", spy("generate")),
+              mock.patch.object(generate.close, "main", spy("close")), redirect_stdout(out)):
+            generate.write_large(small, Path("data"), Path("results"))
+        self.assertEqual(seen, [("generate", 1), ("close", 2), ("generate", 3), ("close", 4)])
+        for line, name in zip(out.getvalue().splitlines(), ("one", "one", "two", "two")):
+            self.assertIn(name, line)
 
     def test_large_option_writes_under_var(self):
         with mock.patch.object(generate, "write_large") as write_large:

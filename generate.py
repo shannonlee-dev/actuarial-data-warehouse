@@ -30,7 +30,10 @@ def write_large(datasets, data_dir: Path, results_dir: Path) -> None:
     """큰 데이터셋을 하나씩 data_dir/<이름>에 쓰고 마감 결과를 results_dir/<이름>에 쓴다."""
     for name, n_pre, n_new, seed, variant, version in datasets:
         folder = Path(data_dir) / name
+        # 단계마다 몇 분씩 걸리므로 시작하기 전에 알린다. 파일로 돌려도 바로 보이게 비운다
+        print(f"{name}: 원천 CSV를 만든다({n_pre + n_new:,}건)", flush=True)
         write_dataset(iter_dataset(n_pre, n_new, seed, variant), folder, version)
+        print(f"{name}: 적재하고 마감한다", flush=True)
         close.main([str(folder), "--out", str(Path(results_dir) / name)])
 
 

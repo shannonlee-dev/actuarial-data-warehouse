@@ -336,7 +336,17 @@ class InputTests(unittest.TestCase):
 
     def test_failed_load_leaves_no_rows(self):
         # 한 줄씩 읽고 쓰므로, 끝쪽에서 멈출 때는 앞의 행이 이미 DB에 들어가 있다
-        tables = [r[0] for r in self.db.execute(
+        with self.subTest(cache="기본"):
+            self.assert_failed_load_leaves_no_rows(self.db)
+        # 캐시가 작으면 커밋 전에 바뀐 페이지가 디스크로 넘친다. 10만 건은 기본 캐시로도 그렇다
+        db = connect()
+        self.addCleanup(db.close)
+        db.execute("PRAGMA cache_size = 1")
+        with self.subTest(cache="1쪽"):
+            self.assert_failed_load_leaves_no_rows(db)
+
+    def assert_failed_load_leaves_no_rows(self, db):
+        tables = [r[0] for r in db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")]
         self.assertEqual(len(tables), 11)
         for table, change, word in (
@@ -348,12 +358,12 @@ class InputTests(unittest.TestCase):
                 original = (self.dataset / f"{table}.csv").read_bytes()
                 self.edit(self.dataset, table, change)
                 with self.assertRaisesRegex(InputError, word):
-                    load(self.db, self.dataset, [B_ERR])
-                self.assertEqual({t: self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    load(db, self.dataset, [B_ERR])
+                self.assertEqual({t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
                                   for t in tables}, dict.fromkeys(tables, 0))
                 (self.dataset / f"{table}.csv").write_bytes(original)
-        load(self.db, self.dataset, [B_ERR])        # 되돌린 DB에 그대로 다시 적재할 수 있다
-        self.assertIn(("B-ERR", 35, 2, 33), batch_counts(self.db))
+        load(db, self.dataset, [B_ERR])        # 되돌린 DB에 그대로 다시 적재할 수 있다
+        self.assertIn(("B-ERR", 35, 2, 33), batch_counts(db))
 
     def test_database_can_spill_to_disk(self):
         # 메모리 DB는 저널도 메모리에만 둔다. 디스크로 넘칠 수 있는 임시 DB는 그렇지 않다

@@ -387,7 +387,8 @@ class OtherSampleTest(unittest.TestCase):
         cls.sample, cls.rows = compare.build(*cls.dirs)
         # 큰 표본일 때의 글: 기대값과 판정 행만 큰 값으로 바꾼다
         cls.large = cls.sample._replace(total=200_000, new=110_000, power=0.9999,
-                                        expected_deaths={"M": 200.0, "F": 100.0})
+                                        expected_deaths={"M": 200.0, "F": 100.0},
+                                        actual_deaths={"M": 211, "F": 87})
 
     def large_rows(self, got):
         others = [r for r in self.rows if r.section != compare.SHIFTED and r.verdict != "FAIL"]
@@ -417,6 +418,22 @@ class OtherSampleTest(unittest.TestCase):
         for part in ("300건", "약 11%", "200건", "약 14%", "100건", "약 20%", "6.4건",
                      "나이별 사망률은 볼 수 없다"):
             self.assertIn(part, large)
+        # 실제 건수는 정보로만 보인다
+        for part in ("남자 211건", "여자 87건", "판정하지 않는다"):
+            self.assertIn(part, large)
+
+    def test_actual_deaths_by_sex(self):
+        men = policy(date(2021, 1, 10))
+        women = replace(men, sex="F")
+        contracts = [contract(men, ("death", date(2022, 1, 1))), contract(men),
+                     contract(men, ("death", date(2022, 1, 1))),
+                     contract(women, ("death", date(2022, 1, 1))),
+                     contract(women, ("surrender", date(2022, 1, 1)))]
+        self.assertEqual(compare.actual_deaths(contracts), {"M": 2, "F": 1})
+        self.assertEqual(compare.actual_deaths(contracts[1:2]), {"M": 0, "F": 0})
+        # 성별 합계가 표의 사망 건수와 같다
+        row = next(r for r in self.rows if r.section == compare.DEATH)
+        self.assertEqual(row.generated, f"{sum(self.sample.actual_deaths.values())}건")
 
     def test_shift_text_follows_power(self):
         off, on = (" ".join(compare._notes(s)[compare.SHIFTED])
@@ -431,6 +448,52 @@ class OtherSampleTest(unittest.TestCase):
             self.assertIn(part, " ".join(notes))
         for part in ("합계를 판정한다", "80%", "실제 정기보험", "서로 다른 두 번의 확인이 아니다"):
             self.assertIn(part, on)
+
+    def test_expected_column_is_explained_per_table(self):
+        # 큰 표에는 대조 합계와 변화 감지 행이 있어 "배수가 뜻하는 평균"이라고만 하면 틀린다
+        old = "목표·기대값 칸은 배수가 뜻하는 평균이다"
+        detection = "변화 감지 행의 이 칸에는 대조 표본의 기대값"
+        committed = compare.Sample(*compare.SMALL_DIRS, 1000, 550, {"M": 1.0, "F": 0.6},
+                                   {"M": 2, "F": 1}, 0.2)
+        texts = [" ".join(compare._notes(s)[compare.SHIFTED])
+                 for s in (committed, self.sample, self.large)]
+        self.assertEqual([old in t for t in texts], [True, False, False])
+        self.assertEqual(["월 사망·해지 확률로 계산한 기대 종료 수" in t for t in texts],
+                         [False, True, True])
+        self.assertEqual([detection in t for t in texts], [False, False, True])
+
+    def test_judged_shift_totals_widen_every_interval(self):
+        # 판정 여부를 가르는 검정력만 바꾸고 나머지는 build()를 그대로 지난다
+        with mock.patch.object(compare, "shift_power", return_value=0.9):
+            sample, rows = compare.build(*self.dirs)
+        before, after = ([r for r in x if r.outside_95 is not None] for x in (self.rows, rows))
+        m = len(after)
+        self.assertEqual(m, len(before) + 2)
+        self.assertEqual([r.item for r in after if r.section == compare.SHIFTED],
+                         ShiftJudgementTest.TOTALS[:2])
+        confidence = 1 - 0.05 / m
+        self.assertNotEqual(f"{confidence:.2%}", f"{1 - 0.05 / len(before):.2%}")
+        summary = rendered(rows, sample).split("## 요약")[1].split("\n## ")[0]
+        self.assertIn(f"구간으로 판정한 행은 {m}개다", summary)
+        self.assertIn(f"신뢰수준을 {confidence:.2%}로", summary)
+        # 다른 절의 판정 구간도 늘어난 행 수로 계산한다
+        half = NormalDist().inv_cdf(1 - 0.025 / m) * math.sqrt(0.6 * 0.4 / 110)
+        men = next(r for r in after if r.item == "성별 — 남")
+        self.assertEqual(men.verdict_interval, f"{0.6 - half:.1%} ~ {0.6 + half:.1%}")
+
+    def test_summary_says_shift_totals_move_together(self):
+        pointer = "두 행은 계약과 난수를 함께 써서 같이 움직인다"
+        def summary(rows, sample):
+            return rendered(rows, sample).split("## 요약")[1].split("\n## ")[0]
+        both_out = self.large_rows((3400, 3100))
+        self.assertIn("기대보다 많다", summary(both_out, self.large))
+        self.assertIn(pointer, summary(both_out, self.large))
+        self.assertNotIn(pointer, COMMITTED.read_text(encoding="utf-8"))
+        # 합계를 판정하지 않은 표에는 그 두 행이 없다
+        many_out = [replace(r, outside_95=True) if r.outside_95 is not None else r
+                    for r in self.rows]
+        self.assertIn("기대보다 많다", summary(many_out, self.sample))
+        self.assertNotIn(pointer, summary(many_out, self.sample))
 
     def test_text_stays_true_when_rows_fail(self):
         text = rendered(self.large_rows((3400, 3100)), self.large)      # 세 행 모두 FAIL

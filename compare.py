@@ -395,6 +395,14 @@ def _persistency_specs(contracts: list[Contract]) -> list:
     return out
 
 
+def actual_deaths(contracts: list[Contract]) -> dict[str, int]:
+    """성별 실제 사망 건수."""
+    out = dict.fromkeys(params.SEX_MIX, 0)
+    for c in contracts:
+        out[c.policy.sex] += sum(t == "death" for t, _ in c.events)
+    return out
+
+
 def expected_deaths(contracts: list[Contract]) -> dict[str, float]:
     """성별 기대 사망 건수. 실제로 노출된 달의 월 사망확률을 더한다."""
     out = dict.fromkeys(params.SEX_MIX, 0.0)
@@ -411,7 +419,7 @@ _REPORT_DEATHS = (1.2, 2.0)
 
 def _death_spec(contracts: list[Contract], expected: dict[str, float]) -> _Count:
     n = len(contracts)
-    deaths = sum(t == "death" for c in contracts for t, _ in c.events)
+    deaths = sum(actual_deaths(contracts).values())
     if n == 1_000:
         public = "[조사 보고서]의 계산으로는 1~4건"
     else:
@@ -615,6 +623,7 @@ class Sample(NamedTuple):
     total: int                          # 계약 수
     new: int                            # 관찰 기간에 가입한 계약 수
     expected_deaths: dict[str, float]   # 성별
+    actual_deaths: dict[str, int]       # 성별. 정보로만 보이고 글을 고르는 데 쓰지 않는다
     power: float                        # 합계 종료 수의 검정력
 
     @property
@@ -635,6 +644,7 @@ def build(control_dir: Path, shifted_dir: Path) -> tuple[Sample, list[CompareRow
     confidence = 1 - (1 - FAMILY_CONFIDENCE) / judged
     sample = Sample(Path(control_dir), Path(shifted_dir), len(control),
                     sum(c.policy.issue_date >= params.WINDOW_START for c in control), deaths,
+                    actual_deaths(control),
                     shift_power(sum(want.control.values()), sum(want.shifted.values())))
     return sample, [r if isinstance(r, CompareRow) else r.judge(confidence) for r in pending]
 
@@ -721,6 +731,8 @@ def _death_notes(sample: Sample) -> tuple:
         f"다르면 알아볼 수 있다. 남녀처럼 크게 나누어 볼 수도 있지만 흔들림이 남자(기대 {men:,.0f}건) "
         f"{swing(men)}, 여자(기대 {women:,.0f}건) {swing(women)}로 커진다. 판정 "
         "구간은 이보다 더 넓으므로, PASS가 작은 치우침까지 없다는 증거는 아니다."), (
+        f"실제 사망은 남자 {sample.actual_deaths['M']:,}건, 여자 {sample.actual_deaths['F']:,}건이다. "
+        "성별 건수는 정보로만 보이고 판정하지 않는다."), (
         f"**볼 수 없는 것.** 나이별 사망률은 볼 수 없다. 가입나이 {params.ENTRY_AGE_MIN}~"
         f"{params.ENTRY_AGE_MAX}세를 한 살씩 나누면 나이마다 기대 사망이 평균 {total / ages:.1f}건이라 "
         "이웃한 나이의 차이가 우연한 흔들림에 묻힌다. 사망률을 높여 건수를 만들지는 않았다.")
@@ -754,10 +766,17 @@ def _asset_notes(sample: Sample) -> tuple:
 
 
 def _shift_notes(sample: Sample) -> tuple:
+    judged = sample.power >= MIN_SHIFT_POWER
+    if sample.committed:
+        expected = "목표·기대값 칸은 배수가 뜻하는 평균이다."
+    else:
+        expected = ("목표·기대값 칸은 월 사망·해지 확률로 계산한 기대 종료 수다. 대조 표본에는 원래 "
+                    "해지율을, 변화 표본에는 높인 해지율을 썼다."
+                    + (" 변화 감지 행의 이 칸에는 대조 표본의 기대값을 적었다." if judged else ""))
     notes = (
         "변화 표본은 대조 표본과 계약과 난수가 같고, 2023-07-01~2025-06-30에 13~24회차인 계약의 월 "
         "해지율만 높다. 실효와 해약을 종료가 결정된 회차(실효는 마지막으로 보험료를 낸 회차)로 "
-        "세었다. 목표·기대값 칸은 배수가 뜻하는 평균이다.",
+        f"세었다. {expected}",
         "2025년 4~6월에 결정된 실효는 실효일이 관찰 종료일 뒤라서 데이터에 사건이 없고, 이 표에도 "
         "없다. 기대값도 같은 기준으로 계산했다.")
     if sample.committed:
@@ -772,7 +791,7 @@ def _shift_notes(sample: Sample) -> tuple:
     # 기준에 못 미친 값이 80%로, 1에 가까운 값이 100%로 보이지 않게 버린다
     shown = "99.9% 이상이" if sample.power >= 0.999 else f"{math.floor(sample.power * 1000) / 10}%"
     power = f"이 표본의 검정력은 {shown}라서"
-    if sample.power < MIN_SHIFT_POWER:
+    if not judged:
         return *notes, (f"{rule} {power} 합계를 판정하지 않는다. 변화를 "
                         "확실히 찾아내려면 계약 수를 늘려야 한다.")
     return *notes, (
@@ -841,8 +860,12 @@ def _result_lines(rows: list[CompareRow], outside: int, m: int) -> list[str]:
     """판정 결과를 옮겨 적는 요약. 결과가 드문지 아닌지는 확률로만 적는다."""
     lines = []
     if outside > m * 0.05:
+        # 종료 수 합계를 판정했을 때만 그 두 행이 셈에 들어 있다
+        together = any(r.section == SHIFTED and r.outside_95 is not None for r in rows)
         lines.append(f"95% 구간을 벗어난 행이 기대보다 많다. 행끼리 독립이라고 단순하게 보면 {outside}개 "
-                     f"이상 벗어날 확률은 약 {_chance(m, outside):.1%}다.")
+                     f"이상 벗어날 확률은 약 {_chance(m, outside):.1%}다."
+                     + (" 다만 13~24회차 종료 수 합계 두 행은 계약과 난수를 함께 써서 같이 움직인다."
+                        if together else ""))
     failed = [r.item for r in rows if r.verdict == "FAIL"]
     if failed:
         lines.append(f"FAIL인 행은 {len(failed)}개다({', '.join(failed)}). 기준이나 시드를 바꾸지 않고 "

@@ -78,7 +78,10 @@ def build_dataset(n_pre: int, n_new: int, seed: int, variant: str) -> Dataset:
 
 
 def _by_policy(ds: Dataset):
-    """모아 둔 Dataset을 `iter_dataset`과 같은 모양으로 내준다."""
+    """모아 둔 Dataset을 `iter_dataset`과 같은 모양으로 내준다.
+
+    계약이 없는 사건·거래가 있으면 조용히 버리지 않고 멈춘다.
+    """
     events, txns = defaultdict(list), defaultdict(list)
     policy_of = {}
     for e in ds.events:
@@ -86,6 +89,9 @@ def _by_policy(ds: Dataset):
         policy_of[e.event_id] = e.policy_id
     for t in ds.txns:
         txns[policy_of[t.event_id]].append(t)
+    left = (events.keys() | txns.keys()) - {p.policy_id for p in ds.policies}
+    if left:
+        raise ValueError(f"Dataset에 없는 계약의 사건이나 거래가 있다: {', '.join(sorted(left))}")
     for p in sorted(ds.policies, key=lambda p: p.policy_id):
         yield p, events[p.policy_id], txns[p.policy_id]
 
