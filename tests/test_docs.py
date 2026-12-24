@@ -4,14 +4,20 @@
 """
 import ast
 import csv
+import io
 import re
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import date
 from pathlib import Path
 from urllib.parse import unquote
 
+import close
+import generate
 import sqlserver
 from closing.load import META, RULES
+from generator import params
 from generator.calendar import due_date
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -184,7 +190,6 @@ class ReadmeTest(unittest.TestCase):
                 self.assertRegex(lines["재현"], r"`python3 [^`]+`")
                 self.assertRegex(lines["증빙"], r"\]\((results|docs|tests)/[^)]+\)")
 
-
     def test_command_files_exist(self):
         """README와 성능 기록에 적은 명령의 파일과 폴더가 저장소에 있다. var/는 만들어야 생긴다."""
         for page in (README, PERFORMANCE):
@@ -224,8 +229,18 @@ def read_result(folder, file):
         return list(csv.DictReader(f))
 
 
+def total_bytes(folder):
+    files = list((ROOT / "results" / folder).iterdir())
+    return len(files), sum(f.stat().st_size for f in files)
+
+
+def count_rows(path):
+    with open(path, encoding="utf-8", newline="") as f:
+        return sum(1 for _ in csv.DictReader(f))
+
+
 class CommittedNumbersTest(unittest.TestCase):
-    """문서에 옮긴 10만 건의 수가 커밋된 결과와 같다."""
+    """문서에 옮긴 수가 커밋된 결과, 원천, 코드와 같다."""
 
     @classmethod
     def setUpClass(cls):
@@ -301,14 +316,14 @@ class CommittedNumbersTest(unittest.TestCase):
                               ("`data/dev100`", "dev100"),
                               ("`data/full1000-control`", "full1000-control"),
                               ("`data/full1000-shifted`", "full1000-shifted")):
-            files = list((ROOT / "results" / folder).iterdir())
+            files, size = total_bytes(folder)
             with self.subTest(folder=folder):
-                self.assertEqual(table[label], [
-                    f"{len(files)}개", f"{sum(f.stat().st_size for f in files):,}", "같다"])
+                self.assertEqual(table[label], [f"{files}개", f"{size:,}", "같다"])
         self.assertEqual([table[f"`var/data/{name}`"][2] for name in self.closes], ["같다"] * 2)
 
     def test_quarantine_counts(self):
-        self.assertIn(f"규칙 {len(RULES)}개", self.readme)
+        for text in (self.readme, self.performance):
+            self.assertEqual(set(re.findall(r"규칙 (\d+)개", text)), {str(len(RULES))})
         counts = []
         for folder in ("fixed20-with-errors", "fixed20-with-history-errors"):
             last = read_result(folder, "close_summary.csv")[-1]
@@ -316,9 +331,80 @@ class CommittedNumbersTest(unittest.TestCase):
             self.assertEqual(int(last["quarantined_rows"]), len(held))
             counts.append(len(held))
         self.assertIn(f"{counts[0]}행과 {counts[1]}행", self.readme)
+        self.assertEqual(set(re.findall(r"격리 (\d+)행", self.readme)), {str(counts[0])})
+
+    def test_fixed20_reclose(self):
+        """마감 출력의 마지막 두 줄과 재마감으로 바뀐 보험료."""
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
+            close.main([str(ROOT / "data" / "fixed20"), "--out", tmp])
+        self.assertIn("\n".join(["```text", *out.getvalue().splitlines()[-2:], "```"]), self.readme)
+        first, second = read_result("fixed20", "close_summary.csv")[-2:]
+        less = int(first["paying_premium_krw"]) - int(second["paying_premium_krw"])
+        self.assertIn(f"재마감에서 월보험료가 {less:,}원 줄었다", self.readme)
+        changes = sorted(int(r["reclose_premium"]) - int(r["initial_premium"])
+                         for r in read_result("fixed20", "reclose_diff.csv"))
+        shown = re.findall(r"\(([−+])([\d,]+)원\)", self.readme)
+        self.assertEqual(sorted(int(n.replace(",", "")) * (1 if sign == "+" else -1)
+                                for sign, n in shown), changes)
+
+    def test_error_batches(self):
+        last = read_result("fixed20-with-errors", "close_summary.csv")[-1]
+        self.assertIn(f"원천 {last['source_rows']}행이 통과 {last['passed_rows']}행과"
+                      f" [격리 {last['quarantined_rows']}행]", self.readme)
+        before = read_result("fixed20", "close_summary.csv")[-1]
+        after = read_result("fixed20-with-history-errors", "close_summary.csv")[-1]
+        held = int(after["quarantined_rows"])
+        self.assertIn(f"[{held}행](results/fixed20-with-history-errors/quarantine.csv)",
+                      self.readme)
+        passed = count_rows(ROOT / "data" / "errors" / "B-HIST" / "events.csv") - held
+        self.assertIn(f"정상 사건 {passed}행은 통과", self.readme)
+        self.assertIn(f"유지 계약이 {before['in_force']}건에서 {after['in_force']}건으로",
+                      self.readme)
+
+    def test_verify_example(self):
+        files, size = total_bytes("fixed20")
+        self.assertIn(f"\n견준 파일 {files}개, {size:,}바이트\n", self.readme)
+
+    def test_shift_window(self):
+        """변화 표본을 말하는 곳에 해지율을 올린 기간과 회차를 함께 적는다."""
+        start, end, _ = params.SHIFT
+        months = "{}~{}회차".format(*params.SHIFT_MONTHS)
+        row = next(" ".join(r) for r in rows(self.readme) if r[0] == "해지율 변화 표본")
+        window = f"{start.year}년 {start.month}월~{end.year}년 {end.month}월의 {months}"
+        for words in (window, f"이 기간에 든 {months}", "계약과 난수가 같아"):
+            self.assertIn(words, row)
+        self.assertIn(window, (ROOT / "warehouse.md").read_text(encoding="utf-8"))
+        self.assertIn(f"계약과 난수가 같고, {start}~{end}의 {months} 해지율만", self.performance)
+        control = self.found(r"종료 수 — 합계\(대조 표본\) \| ([\d,]+)건")
+        counts = [line for line in self.dictionary.splitlines() if f"대조 {control}건" in line]
+        folders = [line for line in self.dictionary.splitlines()
+                   if line.startswith("|") and "해지율을 올린 변화 표본" in line]
+        self.assertEqual((len(counts), len(folders)), (2, 2))
+        for line in counts + folders:
+            self.assertIn(f"{start}~{end}", line)
+
+    def test_dataset_table(self):
+        """사전의 계약·사건 수. 10만 건의 사건 수는 원천이 없어 성능 기록의 표와만 맞춘다."""
+        table = {r[0]: r for r in rows(self.dictionary) if len(r) == 5}
+        for name in ("fixed20", "dev100", "full1000-control", "full1000-shifted"):
+            folder = ROOT / "data" / name
+            with self.subTest(name=name):
+                self.assertEqual(table[f"`data/{name}/`"][2:4], [
+                    f"{count_rows(folder / file):,}" for file in ("contracts.csv", "events.csv")])
+        # 성능 기록의 표는 합계가 커밋된 원천 행 수와 같다(test_source_rows)
+        performance = {r[0]: r[1:] for r in rows(self.performance)}
+        for i, (name, before, during, *_) in enumerate(generate.LARGE_DATASETS):
+            events = performance["사건"][i]
+            with self.subTest(name=name):
+                self.assertEqual(table[f"`var/data/{name}/`"][2:4],
+                                 [f"{before + during:,}", events])
+                self.assertIn(f"`var/results/{name}/handoff_events.csv`({events}행)",
+                              self.dictionary)
 
     def test_sqlserver_limits_in_dictionary(self):
-        self.assertIn(f"{sqlserver.LARGE_GROUP // 10_000}만 행", self.dictionary)
+        body = sections(self.dictionary)["SQL Server로 마감할 때"]
+        self.assertEqual(re.findall(r"(\d+)만 행", body),
+                         [str(sqlserver.LARGE_GROUP // 10_000)] * 2)
         self.assertIn("varchar(400)", (ROOT / "sqlserver" / "01_schema.sql").read_text("utf-8"))
         for words in ("**400바이트가 넘는 값이 있으면 SQL Server만 멈춘다.**",
                       "**NUL 문자(`\\0`)가 있으면 SQL Server만 멈춘다.**", "같은 사건 번호로 이어지면 느리다"):

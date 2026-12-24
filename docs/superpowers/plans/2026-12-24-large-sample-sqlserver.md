@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 작업 폴더 `/home/shannon/__dev/actuary-project/13-actuarial-data-warehouse`, 브랜치 `large-sample-sqlserver`. 태스크마다 커밋한다. **푸시하지 않는다.** 커밋 메시지는 한국어이고 끝에 `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`을 붙인다.
+- 작업 폴더는 이 저장소의 최상위 폴더, 브랜치 `large-sample-sqlserver`. 태스크마다 커밋한다. **푸시하지 않는다.** 커밋 메시지는 한국어이고 끝에 `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`을 붙인다.
 - 기본 실행은 Python 3.10+ 표준 라이브러리와 SQLite만 쓴다. Python 패키지를 설치하지 않는다. 무료 도구만 쓴다.
 - `data/sample.sql`, `sql/snapshot.sql`, `run.py`, `tests/test_snapshot.py`를 바꾸지 않는다. `cd .. && make check`가 계속 통과한다.
 - 이미 커밋된 `data/`와 `results/`의 파일은 1바이트도 바뀌지 않는다(새 파일 추가만 허용). `git diff 13ebf32 --stat -- data results`에 수정·삭제가 없어야 한다.
