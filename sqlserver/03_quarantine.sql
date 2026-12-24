@@ -38,6 +38,9 @@ SELECT seq, sum_insured_krw,
            OVER (PARTITION BY CAST(policy_id AS varbinary(400))) AS first_seq
 INTO #contract
 FROM clean.contract_values;
+-- 아래의 TOP (1) 검사는 첫 행만 찾으면 되어 두 표를 한 행씩 잇는 계획이 뽑히기도 한다. 작업표에
+-- 색인이 없으면 그때마다 표를 처음부터 읽어 시간이 행 수의 제곱으로 늘어난다. 작업표마다 색인을 둔다.
+CREATE UNIQUE CLUSTERED INDEX contract_seq ON #contract (seq);
 
 SELECT w.seq, w.first_seq,
        CASE WHEN w.sum_insured_krw = 0 THEN 'zero_sum_insured'
@@ -60,6 +63,7 @@ INTO #contract_result
 FROM #contract AS w
 JOIN clean.contract_values AS v ON v.seq = w.seq
 LEFT JOIN clean.contract_values AS f ON f.seq = w.first_seq;
+CREATE UNIQUE CLUSTERED INDEX contract_result_seq ON #contract_result (seq);
 
 -- 격리하지 않은 행(재전송 포함)의 값 검사
 DECLARE @bad nvarchar(2048);
@@ -151,6 +155,7 @@ SELECT seq, MIN(seq) OVER (PARTITION BY CAST(policy_id AS varbinary(400)),
                                         CAST(coverage_id AS varbinary(400))) AS first_seq
 INTO #coverage
 FROM src.coverages;
+CREATE UNIQUE CLUSTERED INDEX coverage_seq ON #coverage (seq);
 
 DECLARE @bad nvarchar(2048);
 SELECT TOP (1) @bad = CONCAT('coverages ', clean.short_key(CONCAT(v.policy_id, '|', v.coverage_id)),
@@ -443,6 +448,7 @@ SELECT seq, MIN(seq) OVER (PARTITION BY CAST(event_id AS varbinary(400)),
                                         CAST(item AS varbinary(400))) AS first_seq
 INTO #transaction
 FROM src.transactions;
+CREATE UNIQUE CLUSTERED INDEX transaction_seq ON #transaction (seq);
 
 DECLARE @bad nvarchar(2048);
 SELECT TOP (1) @bad = CONCAT('transactions ', clean.short_key(CONCAT(v.event_id, '|', v.item)),
