@@ -7,7 +7,7 @@
 마감 요약 4개(results/full100k-*/)를 저장소에 쓴다. 다시 만들면 이 파일들도 새로 쓰므로, 같은 결과인지는
 커밋된 것과 비교해서 확인한다.
 
-    git diff --exit-code -- data/full100k.sha256 results/full100k-control results/full100k-shifted
+    git diff --exit-code HEAD -- data/full100k.sha256 results/full100k-control results/full100k-shifted
 """
 import argparse
 import hashlib

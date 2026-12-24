@@ -44,13 +44,13 @@
 # 1. 원천과 마감 결과를 var/ 아래에 만든다. 저장소의 해시와 마감 요약도 새로 쓴다
 python3 generate.py --large
 # 2. 새로 쓴 해시와 요약이 커밋된 것과 같은지 확인한다. 다르면 차이가 나오고 종료 코드가 1이다
-git diff --exit-code -- data/full100k.sha256 results/full100k-control results/full100k-shifted
+git diff --exit-code HEAD -- data/full100k.sha256 results/full100k-control results/full100k-shifted
 # 3. 비교표를 다시 만든다
 python3 compare.py --large
 ```
 
 - **다시 만든 결과가 납품한 것과 같은지는 2번으로 확인한다.** `sha256sum -c data/full100k.sha256`은 `var/`의 원천이 지금 해시 파일과 맞는지만 본다. 1번이 해시 파일도 새로 쓰기 때문에, 1번 바로 뒤에는 다른 데이터를 만들었어도 늘 통과한다. 전에 만들어 둔 원천이 그 뒤로 바뀌거나 깨지지 않았는지 볼 때 쓴다.
-- 1번은 두 번 돌려 28분과 20분, 3번은 1분 걸렸다. 최대 메모리는 약 3.2GB였다. 디스크는 끝난 뒤 `var/`에 약 2.9GB가 남고, 도중에는 SQLite 임시 파일(`/var/tmp`)까지 합쳐 최대 약 4.9GB를 썼다. 한 컴퓨터에서 잰 값이라 다른 컴퓨터에서는 다를 수 있다.
+- 1번은 두 번 돌려 28분과 20분, 3번은 1분 걸렸다. 최대 메모리는 약 3.2GB였다. 디스크는 끝난 뒤 `var/`에 약 2.9GB가 남고, 도중에는 SQLite 임시 파일(`/var/tmp`)까지 합쳐 최대 약 4.9GB를 썼다. 한 컴퓨터에서 잰 값이라 다른 컴퓨터에서는 다를 수 있다. **여유 공간은 10GB를 권한다.** 이 표본을 SQL Server로도 대조하려면(`python3 sqlserver.py verify var/data/full100k-control`) 결과 파일과 컨테이너 안의 사본·데이터베이스가 더 필요하므로 20GB를 권한다. [나눠 잰 값](performance.md#메모리와-디스크)이 따로 있다.
 - **저장소에 있는 것**: 원천 CSV 10개의 해시(`data/full100k.sha256`), 마감 요약·증감·재마감 차이·격리 목록(`results/full100k-control/`, `results/full100k-shifted/`), [비교표](../results/comparison-100k.md). 다시 만들어도 이 파일들은 바뀌지 않아야 한다.
 - **`var/`에만 있는 것**: 원천 CSV, 계약별 스냅샷, 사건 전달 파일. 열의 뜻은 작은 표본과 같다.
 - 두 표본 모두 마감 6건이 `확정`이고 격리된 행은 없다.
@@ -222,6 +222,18 @@ python3 compare.py --large
 
 `python3 close.py <데이터셋 폴더>`가 `results/<데이터셋>/`에 쓴다. 10만 건은 `python3 generate.py --large`가 `var/results/<데이터셋>/`에 모두 쓰고, 작은 파일 네 개만 `results/<데이터셋>/`에 복사한다. **10만 건을 직접 마감할 때는 `--out`을 꼭 붙인다.** `python3 close.py var/data/full100k-control --out var/results/full100k-control`처럼 실행한다. `--out`을 빼면 git이 추적하는 `results/full100k-control/`에 약 545MB인 `handoff_events.csv`와 계약별 스냅샷까지 쓴다. 고정 표본에 오류 배치를 붙여 실행한 결과는 `B-ERR`이 `results/fixed20-with-errors/`, `B-HIST`가 `results/fixed20-with-history-errors/`에 있다. `B-HIST`는 `python3 close.py data/fixed20 --with data/errors/B-HIST --out results/fixed20-with-history-errors`로 실행한다. `--out`을 빼면 `B-ERR` 결과를 덮어쓴다. 여기의 값은 모두 원천에서 계산한 것이라 구분 칸을 두지 않는다.
 
+### SQL Server로 마감할 때
+
+`python3 sqlserver.py close <데이터셋 폴더>`는 같은 이름과 열의 파일을 `var/sqlserver/<데이터셋>/`에 쓴다. `python3 sqlserver.py verify <데이터셋 폴더>`는 두 엔진으로 각각 마감해 비교만 하고 결과 파일을 남기지 않는다. 두 명령 모두 `--with <배치 폴더>`를 붙일 수 있다. 켜고 끄는 법은 [README](../README.md#sql-server에서-같은-마감)에, 비교한 결과와 걸린 시간은 [대조와 실행 시간](performance.md)에 있다.
+
+SQLite와 다른 점은 다음과 같다. 멈출 때는 값을 말없이 자르거나 버리지 않고 이유를 알린다.
+
+- **400바이트가 넘는 값이 있으면 SQL Server만 멈춘다.** 원천 열을 400바이트로 만들었기 때문이다. UTF-8 한글은 한 글자가 3바이트라서 약 133자다.
+- **NUL 문자(`\0`)가 있으면 SQL Server만 멈춘다.** 파이썬 3.10의 CSV 읽기는 NUL을 오류로 보므로, 그 버전에서는 SQLite 쪽도 멈춘다.
+- **수많은 행이 같은 사건 번호로 이어지면 느리다.** 같은 사건 번호를 여러 계약이 쓰면 그 계약들의 사건이 한 묶음이 된다. 묶음에 규칙 위반이 있으면 행을 차례로 확정하므로 큰 묶음일수록 오래 걸린다. 결과는 맞다. 사건 5만 행이 이어진 데이터를 적재하고 격리하는 데 모두 약 23초가 걸렸고, 그보다 큰 묶음은 재지 않았다. 5만 행을 넘으면 차례로 확정하기 전에 경고가 나온다.
+
+`close`와 `verify`는 마감에 쓴 데이터베이스를 컨테이너에 남긴다. 직접 조회해 볼 수 있게 하려는 것이다. 이름은 데이터셋과 배치의 폴더 이름으로 정해지므로, **같은 데이터로 `verify`를 실행하면 앞서 `close`가 남긴 데이터베이스도 지우고 새로 만든다.** 데이터베이스 하나의 크기는 고정 20건이 약 84MB, 10만 건 한 벌이 약 2.3GB다. 10만 건을 한 번 마감하면 서버의 작업 공간까지 합쳐 컨테이너가 약 4.6GB로 커진다. `python3 sqlserver.py down`을 실행하면 컨테이너와 함께 모두 지워진다.
+
 ### 평가일 스냅샷 `snapshot_<close_id>.csv`
 
 마감 하나에 파일 하나다. 평가일까지 가입한 계약마다 한 행이고, 이미 끝난 계약도 `in_force` 0으로 남는다. 키는 `policy_id`다.
@@ -264,7 +276,7 @@ python3 compare.py --large
 - `건수: closing = opening + prior_correction + new + reinstatement − surrender − lapse − death − maturity`
 - `보험료: closing = opening + prior_correction + new + reinstatement − surrender − lapse − death − maturity − paid_up`
 
-납입완료 계약은 계속 유지되므로 건수에서는 빼지 않고(`count`가 0이다) 보험료에서만 뺀다. 기말은 SQL 스냅샷에서, 증감은 Python으로 사건을 하나씩 재생해서 따로 구한다. 둘이 맞지 않으면 실행이 멈춘다.
+납입완료 계약은 계속 유지되므로 건수에서는 빼지 않고(`count`가 0이다) 보험료에서만 뺀다. 기말은 SQL 스냅샷에서, 증감은 Python으로 사건을 하나씩 재생해서 따로 구한다(SQL Server에서는 둘 다 T-SQL이지만 역시 따로 계산한다). 둘이 맞지 않으면 실행이 멈춘다.
 
 ### 재마감 차이 `reclose_diff.csv`
 
@@ -327,10 +339,7 @@ python3 compare.py --large
 - `closes.csv`에 빈 값, `initial`·`reclose`가 아닌 `close_type`, 달력에 없는 날짜, 형식이 다른 `cutoff_at`, 두 번 나온 `close_id`가 있다. 날짜는 `YYYY-MM-DD`, `cutoff_at`은 `YYYY-MM-DDTHH:MM:SS+09:00` 모양이어야 한다. `+00:00`처럼 다른 시간대를 적으면 한국 시각으로 바꿔 쓴다.
 - 담보의 계약, 거래의 사건이 통과한 행에도 격리된 행에도 없다.
 
-SQL Server 쪽(`sqlserver.py`)도 같은 경우에 멈춘다. SQL Server만 멈추는 입력이 두 가지 더 있다. 말없이 자르거나 버리지 않고 이유를 알린다.
-
-- 400바이트가 넘는 값이 있다. SQL Server의 원천 열을 400바이트로 만들었기 때문이다. UTF-8 한글은 한 글자가 3바이트다.
-- NUL 문자(`\0`)가 있다. 파이썬 3.10의 CSV 읽기는 NUL을 오류로 보므로, 그 버전에서는 SQLite 쪽도 멈춘다.
+SQL Server로 마감해도 같은 경우에 멈춘다. SQL Server만 멈추는 입력은 [SQL Server로 마감할 때](#sql-server로-마감할-때)에 적었다.
 
 같은 키로 먼저 통과한 행이 없는 계약이나 사건이 격리되면, 그 계약의 담보나 그 사건의 거래는 버리지 않고 통과로 센다. 마감은 `보류`가 되고 결과는 나온다. 이런 담보와 거래는 유지 계약 수, 월보험료 합, `handoff_events.csv`에 들어가지 않는다. 격리된 계약의 사건도 계약이 없는 것으로 보아(`unknown_policy_id`) 함께 격리하기 때문이다. 사건만 격리되면 그 사건이 없었던 것으로 계약 상태를 정한다. 예를 들어 해약이 격리된 계약은 유지로 남는다. 속성이 바뀐 재적재나 중복 사건은 먼저 통과한 행이 그대로 쓰인다.
 
