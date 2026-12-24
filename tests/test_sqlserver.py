@@ -11,7 +11,6 @@ import os
 import random
 import re
 import shutil
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -129,6 +128,7 @@ LOGS = {"resends": ("source_table", "row_key", "load_batch_id", "loaded_at"),
         "quarantine": ("source_table", "row_key", "load_batch_id", "loaded_at", "rule", "reason",
                        "raw_json")}
 databases = set()       # 시험이 만든 데이터베이스. 끝에 한꺼번에 지운다
+USER_PREFIX = sqlserver.DATABASE_PREFIX
 LOG_IDS = {"resends": ("rowid", "resend_id"), "quarantine": ("quarantine_id", "quarantine_id")}
 
 
@@ -166,7 +166,7 @@ def sqlite_state(dataset, batches=()):
             state[table] = db.execute(f"SELECT {', '.join(columns)} FROM {table}"
                                       f" ORDER BY {LOG_IDS[table][0]}").fetchall()
         return state
-    except (InputError, sqlite3.IntegrityError):
+    except InputError:
         return None
     finally:
         db.close()
@@ -222,7 +222,7 @@ def random_batch(rng, folder):
         elif change == "기존 번호":
             row["event_id"] = rng.choice(events)["event_id"]
         elif change == "빈 번호":
-            row["event_id"] = ""
+            row.update(event_id="", event_type="")      # 규칙에 걸리지 않으면 멈춘다
     if rng.random() < 0.35:
         column, value = rng.choice((("event_type", "cancel"), ("event_type", "premium "),
                                     ("event_date", "2025-06-31"), ("event_date", "2025-04-01 "),
@@ -268,7 +268,15 @@ class ServerTests(unittest.TestCase):
     maxDiff = 4000
 
     @classmethod
+    def setUpClass(cls):
+        # 사용자가 같은 데이터셋으로 만든 데이터베이스를 다시 만들거나 지우지 않는다
+        patch = mock.patch.object(sqlserver, "DATABASE_PREFIX", f"{USER_PREFIX}_test")
+        patch.start()
+        cls.addClassCleanup(patch.stop)
+
+    @classmethod
     def tearDownClass(cls):
+        assert all(name.startswith(f"{USER_PREFIX}_test_") for name in databases), databases
         sqlserver._run("master", "".join(map(sqlserver._drop_sql, databases)))
 
     def setUp(self):
@@ -414,6 +422,23 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertIn(str(self.tmp / "없음"), err.getvalue())
 
+    def test_users_own_database_is_left_alone(self):
+        with mock.patch.object(sqlserver, "DATABASE_PREFIX", USER_PREFIX):
+            name = sqlserver._database_name(FIXED20, [B_ERR])
+        self.assertNotEqual(name, sqlserver._database_name(FIXED20, [B_ERR]))
+
+    def test_large_group_is_warned_about(self):
+        batch = self.tmp / "large"
+        write_source(batch, "events", [event("X", pid, "premium", "2025-06-01")
+                                       for pid in ("000000000014", "000000000019")])
+        for limit, warned in ((4, False), (3, True)):       # 두 계약의 가입 2행과 X 2행이 한 묶음이다
+            err = io.StringIO()
+            with (self.subTest(limit=limit), mock.patch.object(sqlserver, "LARGE_GROUP", limit),
+                  contextlib.redirect_stderr(err)):
+                self.assert_same(FIXED20, [batch])
+                self.assertEqual(bool(re.fullmatch(r"경고: .* 4행이다.*\n", err.getvalue())), warned,
+                                 err.getvalue())
+
     # ------------------------------------------------------------ 글자와 파일 모양
     def test_text_is_compared_and_kept_by_bytes(self):
         pid = "000000000014"
@@ -431,15 +456,17 @@ class ServerTests(unittest.TestCase):
             event("E3", pid, "premium", "2025-06-30 ", **at),           # 보고일보다 뒤인 글자
             event("E4", pid, "lapse", ""),                              # 빈 날짜는 가입 전
             event("E5", pid, "lapse", "2025-06-02", ""),
-            event("", pid, "premium", "2025-06-03"),                    # 빈 번호는 겹치지 않는다
-            event("", pid, "premium", "2025-06-04"),
-            event("", "없음", "premium", "2025-06-04"),
+            event("", "없음", "premium", "2025-06-04"),                  # 격리되면 번호를 짓는다
+            event("", pid, "", "2025-06-04"),
+            event("  ", pid, "", "2025-06-04"),                         # 빈칸은 이름으로 남는다
+            event("", pid, "lapse", "2014-01-01"),
+            event("", pid, "lapse", "2014-01-01"),
             event("E6", "000000000004", "premium ", "2025-06-01"),      # 만기 후, premium이 아님
             event("E7", "000000000009", "reinstatement ", "2025-06-01"),
             event(odd, "없음", odd, odd, cause=odd, source_system=odd),
             event("한글-1", pid, "premium", "2025-06-05", source_system=odd, load_batch_id=" ")])
         state = self.assert_same(FIXED20, [batch])
-        self.assertEqual(len(state["quarantine"]), 9)
+        self.assertEqual(len(state["quarantine"]), 13)
         self.assertIn(odd, [row[7] for row in state["events"]])
 
     def test_file_order_breaks_ties(self):
@@ -460,7 +487,7 @@ class ServerTests(unittest.TestCase):
         contracts[1].update(monthly_premium_krw="99999999999999999999")  # 가장 큰 정수가 된다
         contracts[2].update(monthly_premium_krw="9223372036854775807")
         contracts[3].update(group_id=" ", channel="가나 ")
-        contracts.append({**contracts[0], "policy_id": ""})             # 키가 빈 계약
+        contracts.append({**contracts[0], "policy_id": "", "sum_insured_krw": "0"})
         contracts.append({**contracts[0], "sum_insured_krw": "100000000"})
         contracts.append({**contracts[4], "channel": contracts[4]["channel"] + " "})
         contracts.append({**contracts[5], "policy_id": contracts[5]["policy_id"] + " "})
@@ -472,11 +499,14 @@ class ServerTests(unittest.TestCase):
                           "created_at": "2000-01-01T00:00:00+09:00"})
         write_source(dataset, "contracts", contracts)
         closes = (dataset / "closes.csv").read_text(encoding="utf-8")
-        (dataset / "closes.csv").write_text(closes + "x,,initial,,,\nx ,,initial,,,\n",
-                                            encoding="utf-8")
+        (dataset / "closes.csv").write_text(closes + "".join(
+            f"{close_id},2025-06-30,initial,{cutoff},v1,2024-10-01\n" for close_id, cutoff in (
+                ("x", "2025-07-03T09:00:00+00:00"), ("x ", "2025-07-03T18:00:00-23:59"),
+                ("y", "0001-01-01T09:00:00+09:00"), ("z", "9999-12-31T23:59:59+09:00"))),
+            encoding="utf-8")
         state = self.assert_same(dataset)
         self.assertEqual(sorted(r[4] for r in state["quarantine"]),
-                         ["conflicting_contract_resend"] * 2 + ["zero_sum_insured"] * 3)
+                         ["conflicting_contract_resend"] * 2 + ["zero_sum_insured"] * 4)
         self.assertEqual(len(state["resends"]), 1)
 
     def test_file_shapes_sqlite_accepts(self):
@@ -535,6 +565,16 @@ class ServerTests(unittest.TestCase):
             ("사건 종류 끝 빈칸", "events", 0, {"event_type": "issue "}, None),
             ("사건 종류 대문자", "events", 0, {"event_type": "ISSUE"}, None),
             ("전각 빈칸뿐인 사건 종류", "events", 0, {"event_type": "\u3000"}, None),
+            ("퍼센트", "events", 0, {"event_type": "10%"}, "'10%'"),
+            ("서식 기호", "events", 0, {"event_type": "%d%%s"}, "'%d%%s'"),
+            ("키의 퍼센트", "coverages", 0, {"policy_id": "5%d%"}, "5%d%|MAIN"),
+            ("빈 계약 번호", "contracts", 0, {"policy_id": ""}, None),
+            ("빈칸뿐인 계약 번호", "contracts", 0, {"policy_id": "  "}, None),
+            ("빈 사건 번호", "events", 0, {"event_id": ""}, None),
+            ("빈칸뿐인 사건 번호", "events", 0, {"event_id": " "}, None),
+            ("거래의 빈 사건 번호", "transactions", 0, {"event_id": ""}, None),
+            ("거래의 빈 항목", "transactions", 0, {"item": ""}, None),
+            ("빈 담보 코드", "coverages", 0, {"coverage_id": ""}, None),
             ("성별", "contracts", 0, {"sex": "X"}, None),
             ("성별 끝 빈칸", "contracts", 0, {"sex": "M "}, None),
             ("빈 가입금액", "contracts", 0, {"sum_insured_krw": ""}, None),
@@ -583,22 +623,60 @@ class ServerTests(unittest.TestCase):
             shapes = [("파일 없음", None, "필요한 파일이 없다"), ("빈 파일", "", "열이"),
                       ("다른 열 이름", body.replace(",", ",x", 1), "열이"),
                       ("BOM", "\ufeff" + body, "열이"),
-                      ("열이 모자란 행", body.replace(row, row.rsplit(",", 1)[0] + "\n"), "2번째 줄")]
+                      ("열이 모자란 행", body.replace(row, row.rsplit(",", 1)[0] + "\n"), "2번째 줄"),
+                      ("열이 남는 행", body.replace(row, row.rstrip("\n") + ",남음\n"), "2번째 줄"),
+                      ("UTF-8이 아닌 글자", body.encode() + b"\xff\n", "읽지 못한다"),
+                      ("너무 긴 칸", body + "x" * (csv.field_size_limit() + 1) + "\n", "읽지 못한다")]
             if table != "transactions":
                 shapes.append(("제목 줄뿐", header, "데이터 행이 없다"))
             for shape, text, word in shapes:
                 dataset, name = self.dataset(), f"{table} {shape}"
                 (dataset / f"{table}.csv").unlink()
                 if text is not None:
-                    (dataset / f"{table}.csv").write_text(text, encoding="utf-8")
+                    (dataset / f"{table}.csv").write_bytes(
+                        text if isinstance(text, bytes) else text.encode())
                 inputs[name], words[name] = (dataset, ()), (str(dataset), f"{table}.csv", word)
-        for name, row, word in (("마감 종류", "x,2025-06-30,final,,,", "close_type"),
-                                ("마감 종류 끝 빈칸", "x,,initial ,,,", "close_type"),
-                                ("같은 이름의 마감", "2024-12-31-initial,,initial,,,", "둘 이상")):
+        # 규칙에 걸릴 행(중복 사건 키)도 열 수가 틀리면 멈춘다
+        body = (FIXED20 / "events.csv").read_text(encoding="utf-8")
+        row = body.splitlines()[1]
+        for name, line in (("격리될 행의 모자란 열", row.rsplit(",", 1)[0]),
+                           ("격리될 행의 남는 열", row + ",남음")):
             dataset = self.dataset()
+            (dataset / "events.csv").write_text(body + line + "\n", encoding="utf-8")
+            inputs[name], words[name] = (dataset, ()), (str(dataset / "events.csv"), "번째 줄")
+
+        good = "x,2025-06-30,reclose,2025-07-03T18:00:00+09:00,v1,2024-10-01"
+        cases = [(c, i, v) for i, c in enumerate(CLOSE_COLUMNS) for v in ("", " ")]
+        cases += [("close_type", 2, "final"), ("close_type", 2, "initial "),
+                  ("as_of_date", 1, "2025-06-31"), ("as_of_date", 1, "20250630"),
+                  ("observation_start", 5, "2024-13-01"), ("close_id", 0, "2024-12-31-initial")]
+        cases += [("cutoff_at", 3, v) for v in (
+            "2025-07-03", "2025-07-03T18:00:00", "2025-07-03 18:00:00+09:00",
+            "2025-06-31T18:00:00+09:00", "2025-07-03T24:00:00+09:00", "2025-07-03T18:00:00Z",
+            "2025-07-03T18:00:00+24:00", "2025-07-03T18:00:00-00:00", "50%",
+            "0001-01-01T08:59:59+09:00", "9999-12-31T15:00:00+00:00")]
+        for column, index, value in cases:
+            dataset, name = self.dataset(), f"{column} {value!r}"
+            fields = good.split(",")
+            fields[index] = value
             with open(dataset / "closes.csv", "a", encoding="utf-8") as f:
-                f.write(row + "\n")
-            inputs[name], words[name] = (dataset, ()), ("closes", word)
+                f.write(",".join(fields) + "\n")
+            inputs[name], words[name] = (dataset, ()), ("closes", column, value)
+
+        folder = self.tmp / "폴더인 파일"
+        write_source(folder, "events", [event("E", "000000000014", "", "2025-06-01")])
+        (folder / "contracts.csv").mkdir()
+        inputs["폴더인 파일"] = (FIXED20, [folder])
+        words["폴더인 파일"] = (str(folder / "contracts.csv"), "읽지 못한다")
+        if os.geteuid() != 0:           # root는 권한이 없어도 읽는다
+            dataset = self.dataset()
+            (dataset / "events.csv").chmod(0)
+            inputs["권한 없음"] = (dataset, ())
+            words["권한 없음"] = (str(dataset / "events.csv"), "읽지 못한다")
+            closed = self.dataset()
+            closed.chmod(0)
+            self.addCleanup(closed.chmod, 0o755)
+            inputs["열 수 없는 폴더"], words["열 수 없는 폴더"] = (closed, ()), (str(closed),)
 
         missing = self.tmp / "없음"
         inputs["없는 데이터셋"], words["없는 데이터셋"] = (missing, ()), (str(missing),)
@@ -631,14 +709,12 @@ class ServerTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlserver.ServerInputError,
                                     f"{dataset}/contracts.csv.*400바이트"):
             sqlserver.load_dataset(dataset)
-        for name, extra in (("남는 열", ",남음"), ("NUL", "\0")):
-            dataset = self.dataset()
-            path = dataset / "events.csv"
-            text = path.read_text(encoding="utf-8").rstrip("\n") + extra + "\n"
-            path.write_text(text, encoding="utf-8")
-            with self.subTest(case=name), self.assertRaisesRegex(sqlserver.ServerInputError,
-                                                                 "events.csv"):
-                sqlserver.load_dataset(dataset)
+        self.assertIsNotNone(sqlite_state(dataset))
+        dataset = self.dataset()
+        path = dataset / "events.csv"
+        path.write_text(path.read_text(encoding="utf-8").rstrip("\n") + "\0\n", encoding="utf-8")
+        with self.assertRaisesRegex(sqlserver.ServerInputError, "events.csv.*NUL"):
+            sqlserver.load_dataset(dataset)
 
     def test_failed_load_leaves_no_database(self):
         dataset = self.dataset()

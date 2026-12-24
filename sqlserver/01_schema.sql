@@ -95,10 +95,10 @@ CREATE TABLE src.closes (
 -- ---------------------------------------------------------------- 정제: 통과분
 -- seq는 통과한 원천 행의 처리 순서이고 이 행의 번호로 쓴다. 업무 키(policy_id 등)를 고유
 -- 색인으로 두지 않는 까닭은 색인이 'A'와 'A '를 같은 키로 보기 때문이다. 키가 하나뿐인지는
--- 03_quarantine.sql이 바이트로 확인한다. 키가 빈 계약과 사건은 SQLite처럼 NULL로 통과한다.
+-- 03_quarantine.sql이 바이트로 확인한다.
 CREATE TABLE clean.contracts (
     seq int NOT NULL PRIMARY KEY,
-    policy_id varchar(400) NULL,
+    policy_id varchar(400) NOT NULL,
     product_id varchar(400) NOT NULL,
     group_id varchar(400) NOT NULL,
     issue_date date NOT NULL,
@@ -136,7 +136,7 @@ CREATE TABLE clean.coverages (
 CREATE TABLE clean.events (
     seq int NOT NULL PRIMARY KEY,
     contract_seq int NOT NULL REFERENCES clean.contracts (seq),
-    event_id varchar(400) NULL,
+    event_id varchar(400) NOT NULL,
     policy_id varchar(400) NOT NULL,
     event_type varchar(13) NOT NULL CHECK (event_type IN (
         'issue', 'premium', 'surrender', 'lapse', 'reinstatement', 'death', 'maturity', 'paid_up')),
@@ -166,11 +166,11 @@ CREATE TABLE clean.transactions (
 CREATE TABLE clean.closes (
     seq int NOT NULL PRIMARY KEY,
     close_id varchar(400) NOT NULL,
-    as_of_date varchar(400) NOT NULL,
+    as_of_date date NOT NULL,
     close_type varchar(7) NOT NULL CHECK (close_type IN ('initial', 'reclose')),
-    cutoff_at varchar(400) NOT NULL,
+    cutoff_at varchar(25) NOT NULL,         -- 원문. 견줄 때는 clean.to_kst로 바꾼다
     data_version varchar(400) NOT NULL,
-    observation_start varchar(400) NOT NULL
+    observation_start date NOT NULL
 );
 
 -- 같은 내용으로 다시 온 행: 통과로 세지만 통과 테이블에 두 번째 행을 넣지 않는다.
@@ -252,5 +252,37 @@ CREATE FUNCTION clean.json_text (@value varchar(400)) RETURNS varchar(max) AS
 BEGIN
     RETURN CAST(CONCAT(N'"', REPLACE(CAST(STRING_ESCAPE(@value, 'json') AS nvarchar(max)),
                                      N'\/', N'/'), N'"') AS varchar(max));
+END;
+GO
+
+-- YYYY-MM-DDThh:mm:ss+09:00 모양의 시각을 한국 시각의 같은 모양으로 바꾼다. 시간대는 +00:00처럼
+-- 달라도 된다. 모양이 다르거나, 달력에 없거나, 한국 시각이 1~9999년을 벗어나면 NULL이다.
+-- datetimeoffset은 ±14:00까지만 받으므로 쓰지 않는다.
+CREATE FUNCTION clean.to_kst (@value varchar(400)) RETURNS varchar(25) AS
+BEGIN
+    IF DATALENGTH(@value) <> 25
+       OR @value NOT LIKE '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                        + 'T[0-2][0-9]:[0-5][0-9]:[0-5][0-9][+-][0-2][0-9]:[0-5][0-9]'
+       OR SUBSTRING(@value, 21, 2) > '23' OR RIGHT(@value, 6) = '-00:00'
+        RETURN NULL;
+    DECLARE @first datetime2(0) = '0001-01-01', @last datetime2(0) = '9999-12-31T23:59:00';
+    DECLARE @local datetime2(0) = TRY_CONVERT(datetime2(0), LEFT(@value, 19), 126);
+    DECLARE @offset int = (CAST(SUBSTRING(@value, 21, 2) AS int) * 60
+                           + CAST(SUBSTRING(@value, 24, 2) AS int))
+                          * CASE SUBSTRING(@value, 20, 1) WHEN '-' THEN -1 ELSE 1 END;
+    DECLARE @utc_minute bigint = DATEDIFF_BIG(minute, @first, @local) - @offset;
+    IF @local IS NULL OR @utc_minute < 0
+       OR @utc_minute + 540 > DATEDIFF_BIG(minute, @first, @last)
+        RETURN NULL;
+    RETURN CONVERT(varchar(19), DATEADD(minute, 540 - @offset, @local), 126) + '+09:00';
+END;
+GO
+
+-- 입력이 잘못되어 적재를 멈춘다. THROW는 문구의 %를 서식 기호로 읽으므로 두 번 적는다.
+-- THROW의 문구는 2,048자까지라 원문은 앞 1,000자만 쓴다.
+CREATE PROCEDURE clean.stop_load @message nvarchar(max) AS
+BEGIN
+    DECLARE @text nvarchar(2048) = REPLACE(LEFT(@message, 1000), N'%', N'%%');
+    THROW 50001, @text, 1;
 END;
 GO

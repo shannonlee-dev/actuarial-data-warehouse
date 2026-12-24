@@ -16,6 +16,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -26,6 +27,8 @@ from closing.load import CLOSE_COLUMNS, META, SOURCES
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = ROOT / "sqlserver"
 LOAD_SCRIPTS = ("01_schema.sql", "02_load.sql", "03_quarantine.sql")
+DATABASE_PREFIX = "actuary"
+LARGE_GROUP = 50_000      # 이어진 사건이 이보다 많으면 경고한다. 5만 행에 20초쯤 걸린다
 ENV_FILE = ROOT / "var" / "mssql.env"
 
 CONTAINER = "actuary-warehouse-mssql"
@@ -42,8 +45,8 @@ EULA = f"""SQL Server 2022 Developer Edition은 무료지만 개발·시험에�
 SQLCMD = ('SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" exec /opt/mssql-tools18/bin/sqlcmd "$@"',
           "sqlcmd", "-S", "localhost", "-U", "sa", "-C", "-I", "-b", "-r1", "-f", "65001",
           "-y", "0")
-# 02_load.sql과 03_quarantine.sql이 "입력이 잘못되었다"는 뜻으로 THROW하는 번호
-INPUT_ERROR = 50001
+INPUT_ERROR = 50001         # clean.stop_load가 "입력이 잘못되었다"는 뜻으로 내는 번호
+WARNING = "경고: "          # 스크립트가 보내는 경고의 첫머리
 
 
 class ServerInputError(ValueError):
@@ -146,13 +149,37 @@ def _one_line(text: str) -> str:
 
 
 def _sqlcmd(database: str, sql: str, *options: str) -> subprocess.CompletedProcess:
-    return _docker("exec", "--interactive", CONTAINER, "bash", "-c", *SQLCMD,
-                   "-d", database, *options, "-i", "/dev/stdin", text_in=sql)
+    return _docker(*_sqlcmd_args(database, *options), text_in=sql)
+
+
+def _sqlcmd_args(database: str, *options: str) -> list[str]:
+    return ["exec", "--interactive", CONTAINER, "bash", "-c", *SQLCMD,
+            "-d", database, *options, "-i", "/dev/stdin"]
+
+
+def _sqlcmd_with_warnings(database: str, sql: str, *options: str) -> subprocess.CompletedProcess:
+    """_sqlcmd와 같지만 출력은 버리고, 스크립트가 보낸 경고를 끝나기 전에 바로 알린다."""
+    args = ["docker", *_sqlcmd_args(database, *options)]
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as script:
+        script.write(sql)
+        script.seek(0)
+        with subprocess.Popen(args, stdin=script, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, encoding="utf-8") as process:
+            lines = []
+            for line in process.stderr:
+                lines.append(line)
+                if line.startswith(WARNING):
+                    print(line.rstrip(), file=sys.stderr, flush=True)
+    return subprocess.CompletedProcess(args, process.returncode, "", "".join(lines))
 
 
 def _run(database: str, sql: str, *options: str) -> str:
-    """SQL을 실행하고 출력을 돌려준다. 스크립트가 입력을 거절하면 ServerInputError를 낸다."""
-    result = _sqlcmd(database, sql, *options)
+    """SQL을 실행하고 출력을 돌려준다."""
+    return _output(_sqlcmd(database, sql, *options))
+
+
+def _output(result: subprocess.CompletedProcess) -> str:
+    """성공했으면 출력. 스크립트가 입력을 거절했으면 ServerInputError를 낸다."""
     if result.returncode == 0:
         return result.stdout
     # "Msg 번호, Level …, Line n" 다음 줄부터 문구다. 뒤에 붙는 오류는 앞의 것 때문에 생긴다
@@ -194,7 +221,11 @@ def _database_name(dataset_dir: Path, extra_batches: Sequence[Path]) -> str:
     """
     label = "/".join(Path(d).resolve().name for d in (dataset_dir, *extra_batches))
     safe = re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_")[:60]
-    return f"actuary_{safe}_{hashlib.sha256(label.encode()).hexdigest()[:8]}"
+    return f"{DATABASE_PREFIX}_{safe}_{hashlib.sha256(label.encode()).hexdigest()[:8]}"
+
+
+def _cannot_read(path, error: Exception) -> ServerInputError:
+    return ServerInputError(f"{path}: 읽지 못한다({error})")
 
 
 def _lines(f, path: Path) -> Iterator[str]:
@@ -204,51 +235,66 @@ def _lines(f, path: Path) -> Iterator[str]:
         yield line
 
 
-def _copy_csv(source: Path, target: Path, expected: tuple) -> None:
-    """제목 줄과 행마다 열 수를 확인하면서 복사한다.
-
-    값은 바꾸지 않는다. BULK INSERT는 줄 끝을 한 가지만 알고 빈 줄을 읽지 못하므로, 줄 끝을 LF로
-    맞추고 빈 줄을 뺀다. 저장소의 CSV는 이미 그런 모양이라 사본이 원본과 바이트까지 같다.
-    """
+def _csv_rows(path: Path, expected: tuple) -> Iterator[list[str]]:
+    """제목 줄과 빈 줄이 아닌 행. 제목 줄과 행마다 열 수를 확인한다."""
     try:
-        with (open(source, encoding="utf-8", newline="") as f,
-              open(target, "w", encoding="utf-8", newline="") as out):
-            reader = csv.reader(_lines(f, source))
+        with open(path, encoding="utf-8", newline="") as f:
+            reader = csv.reader(_lines(f, path))
             header = next(reader, [])
             if tuple(header) != expected:
-                raise ServerInputError(f"{source}: 열이 {expected}가 아니다: {header}")
-            writer = csv.writer(out, lineterminator="\n")
-            writer.writerow(header)
+                raise ServerInputError(f"{path}: 열이 {expected}가 아니다: {header}")
+            yield header
             for row in reader:
                 if not row:
                     continue
                 if len(row) != len(expected):
-                    raise ServerInputError(f"{source} {reader.line_num}번째 줄: 열이"
+                    raise ServerInputError(f"{path} {reader.line_num}번째 줄: 열이"
                                            f" {len(expected)}개가 아니라 {len(row)}개다")
-                writer.writerow(row)
-    except (UnicodeDecodeError, csv.Error) as e:
-        raise ServerInputError(f"{source}: UTF-8 CSV로 읽지 못한다({e})") from e
+                yield row
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise _cannot_read(path, e) from e
+
+
+def _copy_csv(source: Path, target: Path, expected: tuple) -> None:
+    """값을 바꾸지 않고 복사한다.
+
+    BULK INSERT는 줄 끝을 한 가지만 알고 빈 줄을 읽지 못하므로, 줄 끝을 LF로 맞추고 빈 줄을
+    뺀다. 저장소의 CSV는 이미 그런 모양이라 사본이 원본과 바이트까지 같다.
+    """
+    with open(target, "w", encoding="utf-8", newline="") as out:
+        csv.writer(out, lineterminator="\n").writerows(_csv_rows(source, expected))
     target.chmod(0o644)         # 컨테이너 안의 서버 계정이 읽을 수 있어야 한다
 
 
-def _copy_sources(dataset_dir: Path, extra_batches: Sequence[Path], target: Path) -> None:
-    """데이터셋은 target/0, 추가 배치는 target/1부터 복사한다. 없는 폴더와 파일은 여기서 막는다."""
-    columns = {s.table: s.columns + META for s in SOURCES}
-    for number, folder in enumerate((dataset_dir, *extra_batches)):
+def _source_files(folder: Path, is_dataset: bool) -> dict[str, tuple]:
+    """폴더에서 읽을 파일의 이름과 열. 있어야 할 폴더나 파일이 없으면 멈춘다."""
+    wanted = {s.table: s.columns + META for s in SOURCES}
+    if is_dataset:
+        wanted["closes"] = CLOSE_COLUMNS
+    try:
         if not folder.is_dir():
             raise ServerInputError(f"{folder}: 폴더가 없다")
-        wanted = columns if number else {**columns, "closes": CLOSE_COLUMNS}
-        found = [name for name in wanted if (folder / f"{name}.csv").is_file()]
-        if number == 0 and len(found) < len(wanted):
-            missing = ", ".join(f"{name}.csv" for name in wanted if name not in found)
-            raise ServerInputError(f"{folder}: 데이터셋에 필요한 파일이 없다: {missing}")
-        if not found:
-            raise ServerInputError(f"{folder}: 추가 배치에 원천 CSV가 하나도 없다")
+        found = {name: columns for name, columns in wanted.items()
+                 if (folder / f"{name}.csv").exists()}
+    except OSError as e:
+        raise _cannot_read(folder, e) from e
+    if is_dataset and len(found) < len(wanted):
+        missing = ", ".join(f"{name}.csv" for name in wanted if name not in found)
+        raise ServerInputError(f"{folder}: 데이터셋에 필요한 파일이 없다: {missing}")
+    if not found:
+        raise ServerInputError(f"{folder}: 추가 배치에 원천 CSV가 하나도 없다")
+    return found
+
+
+def _copy_sources(dataset_dir: Path, extra_batches: Sequence[Path], target: Path) -> None:
+    """데이터셋은 target/0, 추가 배치는 target/1부터 복사한다."""
+    for number, folder in enumerate((dataset_dir, *extra_batches)):
+        files = _source_files(folder, is_dataset=number == 0)
         copy = target / str(number)
         copy.mkdir()
         copy.chmod(0o755)
-        for name in found:
-            _copy_csv(folder / f"{name}.csv", copy / f"{name}.csv", wanted[name])
+        for name, columns in files.items():
+            _copy_csv(folder / f"{name}.csv", copy / f"{name}.csv", columns)
 
 
 def _drop_sql(database: str) -> str:
@@ -279,7 +325,9 @@ def load_dataset(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> str:
                 copied = _docker("cp", tmp, f"{CONTAINER}:{folder}")
             if copied.returncode:
                 raise ServerError(f"컨테이너에 복사하지 못했다: {_one_line(copied.stderr)}")
-            _run("master", sql, "-v", f"folder={folder}", f"batches={len(extra_batches)}")
+            _output(_sqlcmd_with_warnings(
+                "master", sql, "-v", f"folder={folder}", f"batches={len(extra_batches)}",
+                f"large_group={LARGE_GROUP}"))
         finally:
             _docker("exec", "--user", "0", CONTAINER, "rm", "-rf", folder)
     except ServerInputError as e:

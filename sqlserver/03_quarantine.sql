@@ -1,7 +1,7 @@
 -- src의 행을 규칙으로 나눠 clean의 통과 테이블과 격리 목록에 넣는다.
 --
 -- 계약 → 담보 → 사건 → 거래 순서다. 규칙을 먼저 대 보고, 어느 규칙에도 걸리지 않은 행만 값을
--- 검사한다. 규칙이 모르는 잘못된 값이 통과분에 있으면 격리하지 않고 THROW로 적재를 멈춘다.
+-- 검사한다. 규칙이 모르는 잘못된 값이 통과분에 있으면 격리하지 않고 적재를 멈춘다.
 --
 -- 규칙은 "그때까지 통과한 행"과 견준다. 그래서 한 행을 격리하면 뒤 행의 판정이 바뀔 수 있다.
 -- 행을 하나씩 도는 대신 다음과 같이 집합으로 처리한다(아래 "사건" 부분).
@@ -11,6 +11,10 @@
 -- 위반이 없는 묶음은 첫 행부터 차례로 보아도 모두 통과하므로 (1)로 끝난다. (2)에서는 앞 순번이
 -- 모두 확정된 뒤에 다음 순번을 보고, 묶음이 다르면 서로 영향을 주지 않는다. 그래서 두 단계의
 -- 결과는 행을 하나씩 처리한 것과 같다.
+--
+-- 한계: (2)는 가장 큰 묶음의 행 수만큼 되풀이한다. 5만 행이 이어진 묶음에 약 20초가 걸렸다. 계약
+-- 수만 건이 같은 사건 번호를 쓰는 파일이 그렇다. 결과는 맞지만 느리므로, 묶음이
+-- large_group(sqlcmd 변수)행보다 크면 경고를 낸다.
 SET NOCOUNT ON;
 SET XACT_ABORT ON;
 GO
@@ -28,11 +32,10 @@ FROM src.contracts;
 GO
 
 -- 가입금액이 0이 아닌 행 가운데 계약 번호마다 첫 행이 통과한다(first_seq). 뒤에 온 행은 내용이
--- 같으면 재전송, 다르면 격리다. 계약 번호가 빈 행은 서로 같은 계약으로 보지 않는다.
+-- 같으면 재전송, 다르면 격리다.
 SELECT seq, sum_insured_krw,
-       CASE WHEN DATALENGTH(policy_id) = 0 THEN seq
-            ELSE MIN(CASE WHEN sum_insured_krw = 0 THEN NULL ELSE seq END)
-                     OVER (PARTITION BY CAST(policy_id AS varbinary(400))) END AS first_seq
+       MIN(CASE WHEN sum_insured_krw = 0 THEN NULL ELSE seq END)
+           OVER (PARTITION BY CAST(policy_id AS varbinary(400))) AS first_seq
 INTO #contract
 FROM clean.contract_values;
 
@@ -65,6 +68,7 @@ SELECT TOP (1) @bad = CONCAT('contracts ', v.policy_id, ': ', c.name, '의 값 '
 FROM #contract_result AS r
 JOIN src.contracts AS v ON v.seq = r.seq
 CROSS APPLY (VALUES
+    ('policy_id', v.policy_id, IIF(TRIM(v.policy_id) <> '', 1, 0)),
     ('product_id', v.product_id, IIF(DATALENGTH(v.product_id) > 0, 1, 0)),
     ('group_id', v.group_id, IIF(DATALENGTH(v.group_id) > 0, 1, 0)),
     ('issue_date', v.issue_date, clean.is_date(v.issue_date)),
@@ -91,14 +95,14 @@ CROSS APPLY (VALUES
 ) AS c (name, value, is_ok)
 WHERE r.rule_name IS NULL AND c.is_ok = 0
 ORDER BY r.seq;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
 INSERT INTO clean.contracts WITH (TABLOCK)
     (seq, policy_id, product_id, group_id, issue_date, birth_date, entry_age, sex, term_months,
      pay_months, sum_insured_krw, risk_class, channel, payment_method, pricing_basis,
      monthly_premium_krw, as_of_date, source_system, load_batch_id, created_at, data_version)
-SELECT v.seq, CASE WHEN DATALENGTH(v.policy_id) > 0 THEN v.policy_id END, v.product_id, v.group_id,
-       v.issue_date, v.birth_date, v.entry_age, v.sex, v.term_months, v.pay_months,
+SELECT v.seq, v.policy_id, v.product_id, v.group_id, v.issue_date,
+       v.birth_date, v.entry_age, v.sex, v.term_months, v.pay_months,
        v.sum_insured_krw, v.risk_class, v.channel, v.payment_method, v.pricing_basis,
        v.monthly_premium_krw, v.as_of_date, v.source_system, v.load_batch_id, v.created_at,
        v.data_version
@@ -154,7 +158,7 @@ SELECT TOP (1) @bad = CONCAT('coverages ', v.policy_id, '|', v.coverage_id, ': '
 FROM #coverage AS r
 JOIN src.coverages AS v ON v.seq = r.seq
 CROSS APPLY (VALUES
-    ('policy_id', v.policy_id, IIF(DATALENGTH(v.policy_id) > 0, 1, 0)),
+    ('policy_id', v.policy_id, IIF(TRIM(v.policy_id) <> '', 1, 0)),
     ('coverage_id', v.coverage_id,
         IIF(v.coverage_id IN ('MAIN', 'ADB')
             AND DATALENGTH(v.coverage_id) = DATALENGTH(RTRIM(v.coverage_id)), 1, 0)),
@@ -171,7 +175,7 @@ CROSS APPLY (VALUES
 ) AS c (name, value, is_ok)
 WHERE c.is_ok = 0
 ORDER BY r.seq;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
 SELECT TOP (1) @bad = CONCAT('coverages ', v.policy_id, '|', v.coverage_id,
                              ': 같은 키로 내용이 다른 행이 왔는데 이를 거르는 규칙이 없다')
@@ -182,7 +186,7 @@ WHERE r.seq <> r.first_seq
   AND (clean.to_integer(v.sum_insured_krw) <> clean.to_integer(f.sum_insured_krw)
        OR clean.to_integer(v.monthly_premium_krw) <> clean.to_integer(f.monthly_premium_krw))
 ORDER BY r.seq;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
 INSERT INTO clean.coverages WITH (TABLOCK)
     (seq, policy_id, coverage_id, sum_insured_krw, monthly_premium_krw, as_of_date, source_system,
@@ -205,7 +209,8 @@ GO
 -- ================================================================ 사건
 -- 규칙이 보는 값만 모은 작업표. 계약과 사건은 번호로 가리킨다.
 --   contract_seq  통과한 계약의 seq. 없는 계약이면 NULL
---   event_no      같은 사건 번호(event_id)를 쓰는 행 가운데 첫 행의 seq. 빈 번호는 행마다 다르다
+--   event_no      같은 사건 번호(event_id)를 쓰는 행 가운데 첫 행의 seq. 빈 번호는 통과하면
+--                 적재가 멈추므로 잇지 않는다
 --   event_type    '' 결측, '?' 허용하지 않는 값
 --   passed        지금까지 통과한 행(또는 통과했다고 치는 행)
 CREATE TABLE clean.event_work (
@@ -225,7 +230,7 @@ GO
 INSERT INTO clean.event_work WITH (TABLOCK)
     (seq, contract_seq, event_no, event_type, event_date, loaded_date, issue_date, passed)
 SELECT e.seq, c.seq,
-       CASE WHEN DATALENGTH(e.event_id) = 0 THEN e.seq
+       CASE WHEN TRIM(e.event_id) = '' THEN e.seq
             ELSE MIN(e.seq) OVER (PARTITION BY CAST(e.event_id AS varbinary(400))) END,
        t.event_type, CAST(e.event_date AS varbinary(400)),
        CAST(SUBSTRING(e.loaded_at, 1, 10) AS varbinary(40)),
@@ -251,25 +256,27 @@ GO
 
 -- 사건마다 처음 걸리는 규칙. passed = 1이고 먼저 온(seq가 앞선) 사건과 견준다.
 -- (1)과 (2)가 이 뷰를 함께 쓰고, 달라지는 것은 passed뿐이다.
+-- 색인을 정해 준다. 맡겨 두면 한 계약이나 사건 번호에 행이 몰렸을 때 그 행끼리 모두 견주는
+-- 계획을 골라 시간이 행 수의 제곱으로 늘어난다.
 CREATE VIEW clean.event_first_rule AS
 SELECT w.seq, w.group_order, CASE
     WHEN w.event_type = '' THEN 'missing_event_type'
     WHEN w.contract_seq IS NULL THEN 'unknown_policy_id'
-    WHEN EXISTS (SELECT 1 FROM clean.event_work AS p
+    WHEN EXISTS (SELECT 1 FROM clean.event_work AS p WITH (FORCESEEK, INDEX (event_work_no))
                  WHERE p.event_no = w.event_no AND p.passed = 1 AND p.seq < w.seq)
         THEN 'duplicate_event_id'
     WHEN w.loaded_date < w.event_date THEN 'loaded_before_event'
     WHEN w.event_date < w.issue_date THEN 'event_before_issue'
-    WHEN EXISTS (SELECT 1 FROM clean.event_work AS p
+    WHEN EXISTS (SELECT 1 FROM clean.event_work AS p WITH (FORCESEEK, INDEX (event_work_state))
                  WHERE p.contract_seq = w.contract_seq AND p.passed = 1 AND p.seq < w.seq
                    AND p.event_type = 'death' AND p.event_date < w.event_date)
         THEN 'event_after_death'
     WHEN w.event_type = 'premium'
-         AND EXISTS (SELECT 1 FROM clean.event_work AS p
+         AND EXISTS (SELECT 1 FROM clean.event_work AS p WITH (FORCESEEK, INDEX (event_work_state))
                      WHERE p.contract_seq = w.contract_seq AND p.passed = 1 AND p.seq < w.seq
                        AND p.event_type = 'maturity' AND p.event_date < w.event_date)
         THEN 'premium_after_maturity'
-    WHEN EXISTS (SELECT 1 FROM clean.event_work AS p
+    WHEN EXISTS (SELECT 1 FROM clean.event_work AS p WITH (FORCESEEK, INDEX (event_work_state))
                  WHERE p.contract_seq = w.contract_seq AND p.passed = 1 AND p.seq < w.seq
                    AND p.event_type IN ('surrender', 'maturity') AND p.event_date < w.event_date)
         THEN 'event_after_termination'
@@ -282,7 +289,7 @@ SELECT w.seq, w.group_order, CASE
 FROM clean.event_work AS w
 -- 이 사건의 날짜 전 마지막 실효·부활. 같은 날이면 마감과 같은 순서(부활 다음 실효)로 본다
 OUTER APPLY (SELECT TOP (1) p.event_type
-             FROM clean.event_work AS p
+             FROM clean.event_work AS p WITH (FORCESEEK, INDEX (event_work_state))
              WHERE p.contract_seq = w.contract_seq AND p.passed = 1 AND p.seq < w.seq
                AND p.event_type IN ('lapse', 'reinstatement') AND p.event_date < w.event_date
              ORDER BY p.event_date DESC, CASE p.event_type WHEN 'lapse' THEN 0 ELSE 1 END) AS s;
@@ -348,9 +355,19 @@ UPDATE undecided SET passed = 0, group_order = new_group_order;
 
 CREATE INDEX event_work_order ON clean.event_work (group_order) WHERE group_order IS NOT NULL;
 
+-- sqlcmd는 배치가 끝나야 문구를 보인다. 경고가 되풀이보다 먼저 보이도록 GO로 나눈다.
+DECLARE @largest int = (SELECT MAX(group_order) FROM clean.event_work
+                        WHERE group_order IS NOT NULL);
+IF @largest > $(large_group)
+    PRINT CONCAT(N'경고: 사건 번호로 이어진 가장 큰 묶음이 ', @largest,
+                 N'행이다. 한 행씩 확정하므로 오래 걸린다');
+GO
+
 -- (2라) 모든 묶음의 n번째 행을 한 번에 확정한다. 앞 순번은 이미 정해져 있다.
 DECLARE @order int = 1, @last int = (SELECT MAX(group_order) FROM clean.event_work
                                      WHERE group_order IS NOT NULL);
+-- 순번마다 커밋하면 그때마다 로그를 디스크에 쓰느라 훨씬 느리다. 한 트랜잭션으로 묶는다.
+BEGIN TRANSACTION;
 WHILE @order <= @last
 BEGIN
     UPDATE w SET rule_name = r.rule_name, passed = IIF(r.rule_name IS NULL, 1, 0)
@@ -359,6 +376,7 @@ BEGIN
     WHERE w.group_order = @order AND r.group_order = @order;
     SET @order += 1;
 END;
+COMMIT;
 
 -- (3) 통과한 행의 값 검사. 규칙에 걸린 행은 값이 잘못되었어도 격리로 끝난다.
 DECLARE @bad nvarchar(2048);
@@ -367,6 +385,7 @@ SELECT TOP (1) @bad = CONCAT('events ', e.event_id, ': ', c.name, '의 값 ''', 
 FROM clean.event_work AS w
 JOIN src.events AS e ON e.seq = w.seq
 CROSS APPLY (VALUES
+    ('event_id', e.event_id, IIF(TRIM(e.event_id) <> '', 1, 0)),
     ('event_type', e.event_type, IIF(w.event_type = '?', 0, 1)),
     ('event_date', e.event_date, clean.is_date(e.event_date)),
     ('loaded_at', e.loaded_at, clean.is_timestamp(e.loaded_at)),
@@ -381,13 +400,13 @@ CROSS APPLY (VALUES
 ) AS c (name, value, is_ok)
 WHERE w.passed = 1 AND c.is_ok = 0
 ORDER BY w.seq;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
 INSERT INTO clean.events WITH (TABLOCK)
     (seq, contract_seq, event_id, policy_id, event_type, event_date, loaded_at, cause, as_of_date,
      source_system, load_batch_id, created_at, data_version)
-SELECT e.seq, w.contract_seq, CASE WHEN DATALENGTH(e.event_id) > 0 THEN e.event_id END, e.policy_id,
-       e.event_type, e.event_date, e.loaded_at, CASE WHEN DATALENGTH(e.cause) > 0 THEN e.cause END,
+SELECT e.seq, w.contract_seq, e.event_id, e.policy_id, e.event_type,
+       e.event_date, e.loaded_at, CASE WHEN DATALENGTH(e.cause) > 0 THEN e.cause END,
        e.as_of_date, e.source_system, e.load_batch_id, e.created_at, e.data_version
 FROM clean.event_work AS w
 JOIN src.events AS e ON e.seq = w.seq
@@ -431,7 +450,7 @@ SELECT TOP (1) @bad = CONCAT('transactions ', v.event_id, '|', v.item, ': ', c.n
 FROM #transaction AS r
 JOIN src.transactions AS v ON v.seq = r.seq
 CROSS APPLY (VALUES
-    ('event_id', v.event_id, IIF(DATALENGTH(v.event_id) > 0, 1, 0)),
+    ('event_id', v.event_id, IIF(TRIM(v.event_id) <> '', 1, 0)),
     ('item', v.item, IIF(v.item IN ('premium', 'arrears_premium', 'death_benefit', 'adb_benefit',
                                     'surrender_value')
                          AND DATALENGTH(v.item) = DATALENGTH(RTRIM(v.item)), 1, 0)),
@@ -446,7 +465,7 @@ CROSS APPLY (VALUES
 ) AS c (name, value, is_ok)
 WHERE c.is_ok = 0
 ORDER BY r.seq;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
 SELECT TOP (1) @bad = CONCAT('transactions ', v.event_id, '|', v.item,
                              ': 같은 키로 내용이 다른 행이 왔는데 이를 거르는 규칙이 없다')
@@ -456,7 +475,7 @@ JOIN src.transactions AS f ON f.seq = r.first_seq
 WHERE r.seq <> r.first_seq
   AND clean.to_integer(v.amount_krw) <> clean.to_integer(f.amount_krw)
 ORDER BY r.seq;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
 INSERT INTO clean.transactions WITH (TABLOCK)
     (seq, event_id, item, amount_krw, as_of_date, source_system, load_batch_id, created_at,
@@ -492,7 +511,7 @@ BEGIN
     SELECT @bad = CONCAT('coverages: 원천에 없는 계약을 가리키는 행이 ', @rows, '행 있다(첫 행 ',
                          policy_id, '|', coverage_id, ')')
     FROM clean.coverages WHERE seq = @first;
-    THROW 50001, @bad, 1;
+    EXEC clean.stop_load @bad;
 END;
 
 SELECT @rows = COUNT(*), @first = MIN(v.seq)
@@ -507,25 +526,34 @@ BEGIN
     SELECT @bad = CONCAT('transactions: 원천에 없는 사건을 가리키는 행이 ', @rows, '행 있다(첫 행 ',
                          event_id, '|', item, ')')
     FROM clean.transactions WHERE seq = @first;
-    THROW 50001, @bad, 1;
+    EXEC clean.stop_load @bad;
 END;
 GO
 
 -- ================================================================ 마감 목록
--- 통제 파일이라 규칙도 격리도 없다. 종류와 이름만 확인하고, 날짜와 시각은 마감할 때 읽는다.
+-- 통제 파일이라 규칙도 격리도 없다. 행마다 값을 검사해 하나라도 잘못되었으면 멈춘다.
 DECLARE @bad nvarchar(2048);
-SELECT TOP (1) @bad = CONCAT('closes ', close_id, ': close_type의 값 ''', close_type,
-                             '''은 허용하지 않는 값이다')
-FROM src.closes
-WHERE close_type NOT IN ('initial', 'reclose') OR DATALENGTH(close_type) <> 7
-ORDER BY seq;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+SELECT TOP (1) @bad = CONCAT('closes ', v.close_id, ': ', c.name, '의 값 ''', c.value,
+                             '''은 비어 있거나 허용하지 않는 값이다')
+FROM src.closes AS v
+CROSS APPLY (VALUES
+    ('close_id', v.close_id, IIF(TRIM(v.close_id) <> '', 1, 0)),
+    ('as_of_date', v.as_of_date, clean.is_date(v.as_of_date)),
+    ('close_type', v.close_type,
+        IIF(v.close_type IN ('initial', 'reclose') AND DATALENGTH(v.close_type) = 7, 1, 0)),
+    ('cutoff_at', v.cutoff_at, IIF(clean.to_kst(v.cutoff_at) IS NOT NULL, 1, 0)),
+    ('data_version', v.data_version, IIF(TRIM(v.data_version) <> '', 1, 0)),
+    ('observation_start', v.observation_start, clean.is_date(v.observation_start))
+) AS c (name, value, is_ok)
+WHERE c.is_ok = 0
+ORDER BY v.seq;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
-SELECT TOP (1) @bad = CONCAT('closes ', MIN(close_id), ': 같은 이름의 마감이 둘 이상이다')
+SELECT TOP (1) @bad = CONCAT('closes ', MIN(close_id), ': 같은 close_id가 둘 이상 있다')
 FROM src.closes
 GROUP BY CAST(close_id AS varbinary(400))
 HAVING COUNT(*) > 1;
-IF @bad IS NOT NULL THROW 50001, @bad, 1;
+IF @bad IS NOT NULL EXEC clean.stop_load @bad;
 
 INSERT INTO clean.closes
     (seq, close_id, as_of_date, close_type, cutoff_at, data_version, observation_start)

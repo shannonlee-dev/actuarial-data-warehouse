@@ -64,13 +64,13 @@ BEGIN
             BEGIN CATCH
                 SET @message = CONCAT(@batch, '/', @name, '.csv: 읽지 못하는 행이 있다.',
                                       ' 400바이트가 넘는 값이 있는지 본다 (', ERROR_MESSAGE(), ')');
-                THROW 50001, @message, 1;
+                EXEC clean.stop_load @message;
             END CATCH;
             -- 거래가 없는 데이터셋은 있을 수 있다. 추가 배치는 보낼 것이 없으면 파일을 뺀다
             IF @rows = 0 AND (@batch > 0 OR @name <> 'transactions')
             BEGIN
                 SET @message = CONCAT(@batch, '/', @name, '.csv: 데이터 행이 없다');
-                THROW 50001, @message, 1;
+                EXEC clean.stop_load @message;
             END;
         END;
         SET @batch += 1;
