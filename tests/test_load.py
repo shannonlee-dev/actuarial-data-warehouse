@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from closing.close import run_closes
 from closing.load import RULES, InputError, batch_counts, connect, load
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -149,6 +150,51 @@ class InputTests(unittest.TestCase):
         batch.mkdir()
         shutil.copy(FIXED20 / "closes.csv", batch)      # 통제 파일은 원천이 아니다
         self.assert_stops("empty", batches=[batch])
+
+    def test_header_only_files(self):
+        for name in ("contracts", "coverages", "events", "closes"):
+            with self.subTest(file=name):
+                shutil.copytree(FIXED20, self.dataset, dirs_exist_ok=True)
+                self.edit(self.dataset, name, lambda rows: rows.clear())
+                self.assert_stops(f"{name}.csv", "행이 없다")
+
+    def test_header_only_transactions_are_allowed(self):
+        self.edit(self.dataset, "transactions", lambda rows: rows.clear())
+        run = run_closes(self.dataset)
+        self.assertEqual({r["status"] for r in run.summary}, {"확정"})
+        self.assertEqual(run.summary[-1]["source_rows"], 75)    # 79행에서 거래 4행을 뺀다
+
+    def assert_held(self, policy_id, quarantined, passed, premium):
+        """마지막 재마감이 보류이고, 유지 10건·137,800원에서 policy_id 계약만 빠진다."""
+        run = run_closes(self.dataset)
+        self.assertEqual({(r[0], r[1], r[4]) for r in run.quarantine}, quarantined)
+        last = run.summary[-1]
+        self.assertEqual((last["close_id"], last["status"]), ("2025-06-30-reclose", "보류"))
+        self.assertEqual((last["source_rows"], last["passed_rows"], last["quarantined_rows"]),
+                         (79, passed, 79 - passed))
+        self.assertEqual((last["in_force"], last["paying_premium_krw"]), (9, premium))
+        in_force = {r.policy_id for r in run.snapshots["2025-06-30-reclose"] if r.in_force}
+        self.assertNotIn(policy_id, in_force)
+        return {row[0] for row in run.handoff}
+
+    def test_children_of_quarantined_contract_do_not_stop_the_close(self):
+        # 담보가 둘인 유지 계약(월 17,900원). 계약이 격리되면 그 사건도 계약이 없어 격리된다
+        pid = "000000000014"
+        self.edit(self.dataset, "contracts", lambda rows: next(
+            r for r in rows if r["policy_id"] == pid).update(sum_insured_krw="0"))
+        handoff = self.assert_held(pid, {("contracts", pid, "zero_sum_insured"),
+                                         ("events", f"{pid}-0001", "unknown_policy_id")},
+                                   77, 119_900)
+        self.assertNotIn(f"{pid}-0001", handoff)
+
+    def test_children_of_quarantined_event_do_not_stop_the_close(self):
+        # 밀린 보험료 거래가 딸린 부활 사건(월 13,000원). 부활이 빠지면 계약은 실효로 남는다
+        pid, event_id = "000000000010", "000000000010-0003"
+        self.edit(self.dataset, "events", lambda rows: next(
+            r for r in rows if r["event_id"] == event_id).update(event_type=""))
+        handoff = self.assert_held(pid, {("events", event_id, "missing_event_type")},
+                                   78, 124_800)
+        self.assertNotIn(event_id, handoff)
 
     def test_coverage_without_contract(self):
         self.edit(self.dataset, "coverages", lambda rows: rows[0].update(policy_id="4"))

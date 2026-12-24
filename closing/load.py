@@ -9,8 +9,8 @@
 
 규칙은 (이름, 대상 테이블, SQL 조건, 사유)의 목록이고, 적재 코드는 규칙 이름을 모른다.
 
-폴더나 파일이 없을 때, 규칙이 다루지 않는 잘못된 값, 통과한 계약·사건이 없는 담보·거래는
-격리하지 않고 `InputError`로 적재를 멈춘다.
+폴더·파일·데이터 행이 없을 때, 규칙이 다루지 않는 잘못된 값, 계약·사건이 어디에도 없는
+담보·거래는 격리하지 않고 `InputError`로 적재를 멈춘다.
 """
 import csv
 import json
@@ -133,19 +133,22 @@ def connect() -> sqlite3.Connection:
     return db
 
 
-def _read_csv(path: Path, expected: tuple) -> list[dict]:
+def _read_csv(path: Path, expected: tuple, needs_rows: bool) -> list[dict]:
     with open(path, encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         if tuple(reader.fieldnames or ()) != expected:
             raise InputError(f"{path}: 열이 {expected}가 아니다: {reader.fieldnames}")
-        return list(reader)
+        rows = list(reader)
+    if needs_rows and not rows:
+        raise InputError(f"{path}: 데이터 행이 없다")
+    return rows
 
 
-def _stage(db, source: Source, path: Path) -> None:
+def _stage(db, source: Source, path: Path, needs_rows: bool) -> None:
     if not path.exists():
         return
     columns = source.columns + META
-    rows = _read_csv(path, columns)
+    rows = _read_csv(path, columns, needs_rows)
     db.executemany(
         f"INSERT INTO stg_{source.table} ({', '.join(columns)})"
         f" VALUES ({', '.join('?' * len(columns))})",
@@ -153,7 +156,7 @@ def _stage(db, source: Source, path: Path) -> None:
 
 
 def _load_closes(db, path: Path) -> None:
-    rows = _read_csv(path, CLOSE_COLUMNS)
+    rows = _read_csv(path, CLOSE_COLUMNS, True)
     db.executemany(
         f"INSERT INTO closes ({', '.join(CLOSE_COLUMNS)})"
         f" VALUES ({', '.join('?' * len(CLOSE_COLUMNS))})",
@@ -250,24 +253,30 @@ def _check_files(dataset_dir: Path, extra_batches: Sequence[Path]) -> None:
 
 
 def _check_orphans(db) -> None:
-    """통과한 담보에는 통과한 계약이, 통과한 거래에는 통과한 사건이 있어야 한다."""
+    """담보의 계약과 거래의 사건은 통과했거나 격리되어 있어야 한다.
+
+    격리된 계약의 담보와 격리된 사건의 거래는 통과로 남고, 마감은 격리 행 때문에 보류가 된다.
+    """
     for table, key, parent in (("coverages", "policy_id", "contracts"),
                                ("transactions", "event_id", "events")):
         source = _BY_TABLE[table]
         rows = db.execute(
             f"SELECT {', '.join(source.key)} FROM {table} AS t WHERE NOT EXISTS"
             f" (SELECT 1 FROM {parent} AS p WHERE p.{key} = t.{key})"
+            f" AND NOT EXISTS (SELECT 1 FROM quarantine AS q"
+            f" WHERE q.source_table = '{parent}' AND q.row_key = t.{key})"
             f" ORDER BY {', '.join(source.key)}").fetchall()
         if rows:
-            raise InputError(f"{table}: {parent}에 통과한 {key}가 없는 행이 {len(rows)}행 있다"
+            raise InputError(f"{table}: {parent}에 없는 {key}를 가리키는 행이 {len(rows)}행 있다"
                              f"(첫 행 {'|'.join(rows[0])})")
 
 
 def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> None:
     """데이터셋과 추가 배치를 staging에 넣고 규칙으로 통과·격리를 나눈다.
 
-    데이터셋 폴더에는 원천 CSV 4개와 closes.csv가 모두 있어야 한다. 추가 배치는 있는 CSV만
-    읽는다(오류 배치는 계약·사건만 있다). 실패하면 DB에 아무 행도 남기지 않는다.
+    데이터셋 폴더에는 원천 CSV 4개와 closes.csv가 모두 있어야 하고, 거래 말고는 데이터 행이
+    있어야 한다. 추가 배치는 있는 CSV만 읽는다(오류 배치는 계약·사건만 있다). 실패하면 DB에
+    아무 행도 남기지 않는다.
     """
     dirs = [Path(dataset_dir), *(Path(d) for d in extra_batches)]
     _check_files(dirs[0], dirs[1:])
@@ -276,7 +285,8 @@ def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path
                   .fetchone()[0] for s in SOURCES}
         for d in dirs:
             for source in SOURCES:
-                _stage(db, source, d / f"{source.table}.csv")
+                _stage(db, source, d / f"{source.table}.csv",
+                       needs_rows=d is dirs[0] and source.table != "transactions")
         _load_closes(db, Path(dataset_dir) / "closes.csv")
         for source in SOURCES:
             _process(db, source, starts[source.table])
