@@ -300,7 +300,8 @@ def _mean_age_row(contracts: list[Contract]) -> CompareRow:
         f"표준오차 = 표준편차 {params.ENTRY_AGE_SD}세 ÷ √{len(new)}. 공개값은 신규 가입이 아니라 "
         "전체 가입자의 나이라서 참고만 한다",
         _verdict(abs(mean - target) <= tolerance), ATTR,
-        verdict_interval=f"{target - tolerance:.2f} ~ {target + tolerance:.2f}세(±2×표준오차)")
+        verdict_interval=f"{target - tolerance:.2f} ~ {target + tolerance:.2f}세"
+                         f"(±{AGE_TOLERANCE_SE}×표준오차)")
 
 
 # (이름, 가입일 시작, 끝, 회차별 공시값). 공시는 측정연도 기준이라 13회차는 판매 다음 해,
@@ -367,7 +368,7 @@ def _premium_rows() -> list[CompareRow]:
             f"1억원·60세만기·전기납·표준체. 차이 {got / anchor - 1:+.1%}",
             _verdict(abs(got - anchor) <= PREMIUM_TOLERANCE * anchor), PREMIUM,
             verdict_interval=f"{anchor * (1 - PREMIUM_TOLERANCE):,.0f} ~ "
-                             f"{anchor * (1 + PREMIUM_TOLERANCE):,.0f}원(±10%)"))
+                             f"{anchor * (1 + PREMIUM_TOLERANCE):,.0f}원(±{PREMIUM_TOLERANCE:.0%})"))
     return rows
 
 
@@ -396,6 +397,7 @@ def _asset_rows() -> list[CompareRow]:
         book[r["as_of_date_val"], r["asset_type"]] += int(r["book_value_krw"])
     days = [d.isoformat() for d in params.VALUATION_DATES]
     totals = {d: sum(v for (on, _), v in book.items() if on == d) for d in days}
+    tolerance = WEIGHT_TOLERANCE * 100      # %p
     rows = []
     for kind, (pct, _) in params.ASSET_MIX.items():
         name, public, note = _ASSETS[kind]
@@ -404,7 +406,8 @@ def _asset_rows() -> list[CompareRow]:
         rows.append(CompareRow(
             f"자산 — {name}", " / ".join(f"{s:.2%}" for s in shares), f"{pct}%",
             f"{public} ([파이낸셜뉴스 2025-11-18])", f"장부가 기준. {note}", _verdict(ok), ASSET,
-            verdict_interval=f"{pct - 0.1:.1f} ~ {pct + 0.1:.1f}%(±0.1%p)"))
+            verdict_interval=f"{pct - tolerance:.1f} ~ {pct + tolerance:.1f}%"
+                             f"(±{tolerance:.1f}%p)"))
     return rows
 
 
@@ -532,6 +535,10 @@ NOTES = {
         "k회차 유지율은 1회차부터 k회차까지 모든 보험료를 납입기일에 낸 계약의 비율이다. 실효했다가 "
         "부활한 계약은 유지로 세지 않는다. 대조 표본에서 k회차 기일이 관찰 종료일까지 온 계약만 "
         "센다.",
+        "기대값은 생성기가 쓰는 월 사망·해지 확률로 계산했다. 그래서 PASS는 \"생성기가 정한 확률대로 "
+        "나왔다\"는 뜻이고, 실제 정기보험의 유지율과 같다는 뜻이 아니다. 생성기의 판매연도 배수를 공시 "
+        "유지율에 맞춰 정했으므로, 생성 결과나 기대값이 공시와 가까운 것은 일부 그렇게 만든 결과이고 "
+        "독립된 검증이 아니다.",
         "금감원 등의 공시 유지율은 판정에 쓰지 않는다. 정의가 다르기 때문이다. 금감원 공시는 "
         "보험료 금액 기준이고 이 표는 건수 기준이다. 공시는 정기보험만이 아니라 업계 전체(또는 생보 전체, 생보 "
         "보장성)의 값이다. 실효 후 부활한 계약을 다루는 방식도 다를 수 있다.",
@@ -542,6 +549,8 @@ NOTES = {
         "보험료를 낸 달과 납입완료 뒤 유지 중인 달을 노출로 센다. 미납 유예 기간, 실효 기간, 부활한 "
         "달은 생성기가 사망을 판정하지 않으므로 뺀다. 관찰 시작과 끝에 걸친 달은 관찰 기간에 든 "
         "날짜 비율만큼만 센다.",
+        "기대 건수는 생성기가 쓰는 월 사망확률로 계산했다. 그래서 PASS는 \"생성기가 정한 확률대로 "
+        "나왔다\"는 뜻이고, 실제 정기보험의 사망률과 같다는 뜻이 아니다.",
         "데이터에는 추출일(2025-08-31)까지 보고된 사망만 있다. 아직 보고되지 않은 사망만큼 기대 "
         "건수가 조금 크게 잡히지만 보정하지 않았다.",
         "사망이 몇 건뿐이라 이 데이터로 사망률을 분석할 수는 없다. 사망·늦은 보고·재마감 사례는 손으로 "

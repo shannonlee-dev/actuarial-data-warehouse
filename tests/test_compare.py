@@ -1,11 +1,16 @@
+import csv
+import math
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
+from statistics import NormalDist
+from unittest import mock
 
 import compare
-from compare import (binomial_interval, build_rows, decision_month, exposed_months,
-                     persists, poisson_interval, write_markdown)
+from compare import (binomial_interval, build_rows, decision_month, expected_persistency,
+                     exposed_months, persists, poisson_interval, write_markdown)
 from generator import params
 from generator.calendar import due_date, lapse_date
 from generator.policies import Policy
@@ -42,6 +47,96 @@ class IntervalTest(unittest.TestCase):
         self.assertTrue(lo2 < lo and hi < hi2)
         # P(X<=5) = 0.98344, P(X<=6) = 0.99547
         self.assertEqual(poisson_interval(2.0, confidence=0.99), (0, 6))
+
+
+class VerdictTest(unittest.TestCase):
+    """판정이 실제로 FAIL을 낼 수 있는지 본다. 신뢰수준은 22행일 때의 값이다."""
+    CONFIDENCE = 1 - 0.05 / 22
+
+    def share(self, hits):
+        # n=100, p=0.3: 95% 구간 21.0~39.0%, 판정 구간 16.0~44.0%
+        return compare._Share("절", "항목", hits, 100, 0.3, "-", "-").judge(self.CONFIDENCE)
+
+    def count(self, count):
+        # 기대 2건: 95% 구간 0~5건. P(X<=6) = 0.99547, P(X<=7) = 0.99890이라 판정 구간은 0~7건
+        return compare._Count("절", "항목", count, 2.0, "-", "-").judge(self.CONFIDENCE)
+
+    def test_share(self):
+        self.assertEqual([(r.verdict, r.outside_95) for r in map(self.share, (30, 42, 45, 15))],
+                         [("PASS", False), ("PASS", True), ("FAIL", True), ("FAIL", True)])
+
+    def test_count(self):
+        self.assertEqual([(r.verdict, r.outside_95) for r in map(self.count, (2, 6, 7, 8))],
+                         [("PASS", False), ("PASS", True), ("PASS", True), ("FAIL", True)])
+
+    def test_mean_age_tolerance(self):
+        # 100건이면 표준오차 0.9세, 허용 범위 ±1.8세
+        def verdict(age):
+            p = replace(policy(date(2022, 1, 1)), entry_age=age)
+            return compare._mean_age_row([contract(p)] * 100).verdict
+        self.assertEqual([verdict(a) for a in (43.7, 43.9, 40.3, 40.1)],
+                         ["PASS", "FAIL", "PASS", "FAIL"])
+
+    def test_premium_tolerance_is_ten_percent(self):
+        anchors = params.PREMIUM_ANCHORS
+        for ratio, verdict in ((1.09, "PASS"), (1.11, "FAIL"), (0.91, "PASS"), (0.89, "FAIL")):
+            with mock.patch.object(compare, "main_premium",
+                                   lambda sex, age, *_: round(anchors[sex, age] * ratio)):
+                self.assertEqual({r.verdict for r in compare._premium_rows()}, {verdict}, ratio)
+
+    def test_asset_tolerance_is_a_tenth_of_a_point(self):
+        def verdicts(moved):    # 국고채에서 moved(만분율)를 현금으로 옮긴다
+            weights = {k: pct * 100 for k, (pct, _) in params.ASSET_MIX.items()}
+            weights["ktb"] -= moved
+            weights["cash"] += moved
+            rows = [{"as_of_date_val": d.isoformat(), "asset_type": k, "book_value_krw": str(w)}
+                    for d in params.VALUATION_DATES for k, w in weights.items()]
+            with mock.patch.object(compare, "_read", lambda path: rows):
+                return {r.item: r.verdict for r in compare._asset_rows()}
+        self.assertEqual(set(verdicts(8).values()), {"PASS"})
+        failed = {item for item, v in verdicts(15).items() if v == "FAIL"}
+        self.assertEqual(failed, {"자산 — 국고채", "자산 — 현금"})
+
+
+def monthly(annual):
+    return 1 - (1 - annual) ** (1 / 12)
+
+
+class ExpectedValueTest(unittest.TestCase):
+    """기대값을 params의 숫자와 생명표 값(42·43세 남자)을 직접 적어 따로 계산한다."""
+
+    def test_short_persistency(self):
+        # 2021년 판매: 1~2월 해지율 0.3% × 1.15. 사망은 qx 0.00137 × 0.35 × 1년차 0.55
+        p = policy(date(2021, 3, 10))
+        month = (1 - monthly(0.00137 * 0.35 * 0.55)) * (1 - 0.003 * 1.15)
+        self.assertEqual(expected_persistency(p, 1), 1.0)
+        self.assertAlmostEqual(expected_persistency(p, 2), month, places=12)
+        self.assertAlmostEqual(expected_persistency(p, 3), month ** 2, places=12)
+
+    def test_persistency_through_month_13_uses_control(self):
+        # 2022-07-10 판매 GA: 거시 충격 ×1.1, 13회차 봉우리 ×1.2. 13회차는 변화 구간(×1.6) 안이다
+        p = policy(date(2022, 7, 10))
+        lapses = [0.003] * 2 + [0.020] * 4 + [0.012] * 6 + [0.022 * 1.2]
+        deaths = ([0.00146 * 0.35 * 0.55] * 6 + [0.00136 * 0.35 * 0.55] * 6
+                  + [0.00150 * 0.35 * 0.6625])
+        want = math.prod((1 - monthly(d)) * (1 - w * 1.1) for d, w in zip(deaths, lapses))
+        self.assertAlmostEqual(expected_persistency(p, 14), want, places=12)
+
+    def test_expected_deaths(self):
+        # 2024-01-10 가입, 석 달 노출 뒤 실효 / 2025-06-21 가입, 첫 달 30일 가운데 10일만 관찰
+        first, second = date(2024, 1, 10), date(2025, 6, 21)
+        spec = compare._death_spec([
+            contract(policy(first), ("lapse", lapse_date(due_date(first, 4))), paid=[1, 2, 3]),
+            contract(policy(second), ("death", date(2025, 6, 25)), paid=[1])])
+        want = 3 * monthly(0.00143 * 0.35 * 0.55) + monthly(0.00140 * 0.35 * 0.55) * 10 / 30
+        self.assertEqual(spec.count, 1)
+        self.assertAlmostEqual(spec.mu, want, places=12)
+
+    def test_recorded_share(self):
+        # 실효 85%는 실효일(미납 기일의 두 달 뒤 1일)이 6/30까지일 때만, 해약 15%는 날짜 비율만큼
+        p = policy(date(2023, 7, 10))
+        for k, want in ((13, 1.0), (21, 1.0), (22, 0.15), (23, 0.15), (24, 0.15 * 21 / 30)):
+            self.assertAlmostEqual(compare._recorded_share(p, k), want, places=12, msg=k)
 
 
 class PersistencyTest(unittest.TestCase):
@@ -130,6 +225,28 @@ class ComparisonTest(unittest.TestCase):
                                      for r in self.rows), 1, (cohort, k))
         self.assertEqual(sum("월보험료" in r.item for r in self.rows), len(params.PREMIUM_ANCHORS))
         self.assertEqual(sum(r.item.startswith("자산") for r in self.rows), len(params.ASSET_MIX))
+
+    def test_attributes_are_judged_on_new_contracts(self):
+        with open(ROOT / "data" / "full1000-control" / "contracts.csv", encoding="utf-8") as f:
+            new = [r for r in csv.DictReader(f) if r["issue_date"] >= "2020-07-01"]
+        self.assertEqual(len(new), 550)
+        rows = {r.item: r for r in self.rows if r.section == compare.ATTR}
+        shares = [r for r in rows.values() if r.outside_95 is not None]
+        self.assertEqual(len(shares), 12)
+        for r in shares:
+            self.assertRegex(r.generated, r"^\d+\.\d% \(\d+/550\)", r.item)
+        men = sum(r["sex"] == "M" for r in new)
+        self.assertIn(f"({men}/550)", rows["성별 — 남"].generated)
+        mean = sum(int(r["entry_age"]) for r in new) / 550
+        self.assertTrue(rows["평균 가입나이"].generated.startswith(f"{mean:.2f}세"))
+
+    def test_bonferroni_confidence(self):
+        judged = [r for r in self.rows if r.outside_95 is not None]
+        self.assertEqual(len(judged), 22)
+        # 성별 행: n=550, p=0.6, 양쪽 꼬리 0.025/22
+        half = NormalDist().inv_cdf(1 - 0.025 / 22) * math.sqrt(0.6 * 0.4 / 550)
+        row = next(r for r in judged if r.item == "성별 — 남")
+        self.assertEqual(row.verdict_interval, f"{0.6 - half:.1%} ~ {0.6 + half:.1%}")
 
     def test_verdict_interval_contains_plain_interval(self):
         judged = [r for r in self.rows if r.outside_95 is not None]
