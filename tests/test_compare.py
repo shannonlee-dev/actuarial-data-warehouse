@@ -1,7 +1,11 @@
+import contextlib
 import csv
+import inspect
+import io
 import math
 import tempfile
 import unittest
+from collections import Counter
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -13,6 +17,7 @@ from compare import (binomial_interval, build_rows, decision_month, expected_per
                      exposed_months, persists, poisson_interval, write_markdown)
 from generator import params
 from generator.calendar import due_date, lapse_date
+from generator.dataset import iter_dataset, write_dataset
 from generator.policies import Policy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,6 +52,23 @@ class IntervalTest(unittest.TestCase):
         self.assertTrue(lo2 < lo and hi < hi2)
         # P(X<=5) = 0.98344, P(X<=6) = 0.99547
         self.assertEqual(poisson_interval(2.0, confidence=0.99), (0, 6))
+
+    def test_exact_quantiles_for_large_n(self):
+        n, confidence = 55_000, 1 - 0.05 / 24
+        for c in (0.95, confidence):
+            got = [x * n for x in binomial_interval(n, 0.00005, c)]
+            for a, b in zip(got, poisson_interval(2.75, c)):
+                self.assertLessEqual(abs(a - b), 1 + 1e-9, c)
+        # n=1000, p=0.002은 누적확률을 정수 조합으로 직접 더한 기준값과 같아야 한다
+        cdf, total = [], 0.0
+        for x in range(1001):
+            total += math.comb(1000, x) * 0.002 ** x * 0.998 ** (1000 - x)
+            cdf.append(total)
+        for c in (0.95, confidence):
+            tail = (1 - c) / 2
+            want = tuple(next(x for x, v in enumerate(cdf) if v >= q) / 1000
+                         for q in (tail, 1 - tail))
+            self.assertEqual(binomial_interval(1000, 0.002, c), want)
 
 
 class VerdictTest(unittest.TestCase):
@@ -98,6 +120,61 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(failed, {"자산 — 국고채", "자산 — 현금"})
 
 
+def shift_rows(got, want, sd=10.0):
+    """합계만 있는 가짜 실제값·기대값(대조, 변화)으로 만든 변화 표본 행."""
+    cell = compare.SHIFT_CELLS[0]
+    rows = compare._shift_rows(
+        tuple(Counter({cell: x}) for x in got),
+        compare.ShiftExpectation(*(Counter({cell: x}) for x in want), 5.0, sd, sd))
+    return [r if isinstance(r, compare.CompareRow) else r.judge(1 - 0.05 / 24) for r in rows]
+
+
+class ShiftJudgementTest(unittest.TestCase):
+    TOTALS = ["13~24회차 종료 수 — 합계(대조 표본)", "13~24회차 종료 수 — 합계(변화 표본)",
+              "13~24회차 종료 수 — 변화 감지"]
+
+    def test_shift_power(self):
+        for means, lo, hi in (((30.3, 40.4), 0.22, 0.23), ((182, 243), 0.83, 0.85),
+                              ((3029, 4044), 0.999, 1.0)):
+            self.assertTrue(lo < compare.shift_power(*means) <= hi, means)
+        self.assertEqual(compare.shift_power(0, 0), 0)      # 13~24회차가 없는 아주 작은 표본
+
+    def test_shift_is_judged_only_with_power(self):
+        # 대조 100건이면 변화 143건은 검정력 79%, 145건은 81%다
+        self.assertLess(compare.shift_power(100, 143), 0.80)
+        self.assertGreater(compare.shift_power(100, 145), 0.80)
+        off, on = shift_rows((100, 143), (100, 143)), shift_rows((100, 145), (100, 145))
+        self.assertEqual([r.item for r in off[4:]], ["13~24회차 종료 수 — 합계"])
+        self.assertEqual({(r.verdict, r.outside_95) for r in off}, {("비교불가", None)})
+        self.assertEqual([r.item for r in on[4:]], self.TOTALS)
+        self.assertEqual({(r.verdict, r.outside_95) for r in on[:4]}, {("비교불가", None)})
+        for power, count in ((0.80, 7), (0.7999, 5)):       # 80%이면 판정한다
+            with mock.patch.object(compare, "shift_power", lambda *_: power):
+                self.assertEqual(len(shift_rows((100, 145), (100, 145))), count)
+
+    def test_power_uses_expected_not_actual_counts(self):
+        self.assertEqual(len(shift_rows((100, 300), (100, 143))), 5)
+        self.assertEqual(len(shift_rows((100, 100), (100, 145))), 7)
+
+    def test_totals_use_normal_interval(self):
+        # 표준편차 10건: 95% 구간 ±19.6건, 24행일 때 판정 구간 ±30.8건
+        def verdicts(got):
+            return [(r.verdict, r.outside_95) for r in shift_rows(got, (200, 280))[4:6]]
+        self.assertEqual(verdicts((219, 261)), [("PASS", False)] * 2)
+        self.assertEqual(verdicts((230, 250)), [("PASS", True)] * 2)
+        self.assertEqual(verdicts((231, 249)), [("FAIL", True)] * 2)
+
+    def test_detection_needs_three_standard_deviations(self):
+        def detection(actual, control_mean):
+            return shift_rows((200, actual), (control_mean, 300))[-1]
+        self.assertEqual(detection(230, 200).verdict, "PASS")       # z = 3
+        self.assertEqual(detection(230, 200.1).verdict, "FAIL")     # z = 2.99
+        self.assertIn("2.99배", detection(230, 200.1).generated)
+        # 반올림으로 기준을 넘은 것처럼 보이면 안 된다
+        self.assertNotIn("3.00배", detection(230, 200.01).generated)
+        self.assertIsNone(detection(230, 200).outside_95)           # 본페로니 행 수에 넣지 않는다
+
+
 def monthly(annual):
     return 1 - (1 - annual) ** (1 / 12)
 
@@ -125,9 +202,10 @@ class ExpectedValueTest(unittest.TestCase):
     def test_expected_deaths(self):
         # 2024-01-10 가입, 석 달 노출 뒤 실효 / 2025-06-21 가입, 첫 달 30일 가운데 10일만 관찰
         first, second = date(2024, 1, 10), date(2025, 6, 21)
-        spec = compare._death_spec([
+        contracts = [
             contract(policy(first), ("lapse", lapse_date(due_date(first, 4))), paid=[1, 2, 3]),
-            contract(policy(second), ("death", date(2025, 6, 25)), paid=[1])])
+            contract(policy(second), ("death", date(2025, 6, 25)), paid=[1])]
+        spec = compare._death_spec(contracts, compare.expected_deaths(contracts))
         want = 3 * monthly(0.00143 * 0.35 * 0.55) + monthly(0.00140 * 0.35 * 0.55) * 10 / 30
         self.assertEqual(spec.count, 1)
         self.assertAlmostEqual(spec.mu, want, places=12)
@@ -200,7 +278,7 @@ class DecisionMonthTest(unittest.TestCase):
 class ComparisonTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.rows = build_rows()
+        cls.sample, cls.rows = compare.build(*compare.SMALL_DIRS)
 
     def test_all_rows_have_basis(self):
         self.assertTrue(self.rows)
@@ -274,16 +352,146 @@ class ComparisonTest(unittest.TestCase):
         extra = sum(moved.values()) - sum(base.values())
         self.assertLess(sum(counts[1].values()) - sum(counts[0].values()), extra)
 
-    def test_markdown_written(self):
+    def test_small_table_is_byte_identical(self):
+        rows = build_rows()
+        self.assertEqual(rows, self.rows)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "comparison.md"
-            write_markdown(self.rows, path)
+            write_markdown(rows, path, self.sample)
             fresh = path.read_bytes()
         self.assertEqual(fresh, COMMITTED.read_bytes(), "python3 compare.py를 다시 실행한다")
         text = COMMITTED.read_text(encoding="utf-8").replace("\\~", "~")   # 물결표는 이스케이프한다
         self.assertIn("1,000건은 표본이 작아 구간 판정", text.split("\n## ")[0])
         for row in self.rows:
             self.assertIn(row.item, text)
+
+
+def rendered(rows, sample):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "x.md"
+        write_markdown(rows, path, sample)
+        return path.read_text(encoding="utf-8").replace("\\~", "~")
+
+
+class OtherSampleTest(unittest.TestCase):
+    """커밋된 1,000건이 아닌 표본. 계약 200건 한 쌍을 임시 폴더에 만들어 쓴다."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        cls.dirs = tuple(cls.root / f"trial-{v}" for v in ("control", "shifted"))
+        for folder, variant in zip(cls.dirs, ("control", "shifted")):
+            write_dataset(iter_dataset(90, 110, 990020, variant), folder, "trial-v1")
+        cls.sample, cls.rows = compare.build(*cls.dirs)
+        # 큰 표본일 때의 글: 기대값과 판정 행만 큰 값으로 바꾼다
+        cls.large = cls.sample._replace(total=200_000, new=110_000, power=0.9999,
+                                        expected_deaths={"M": 200.0, "F": 100.0})
+
+    def large_rows(self, got):
+        others = [r for r in self.rows if r.section != compare.SHIFTED and r.verdict != "FAIL"]
+        return others + shift_rows(got, (3000, 4000), sd=55.0)
+
+    def test_large_table_has_no_small_sample_claims(self):
+        self.assertEqual((self.sample.total, self.sample.new), (200, 110))
+        texts = {"작은 표본": rendered(self.rows, self.sample),
+                 "큰 표본": rendered(self.large_rows((3000, 4000)), self.large)}
+        for name, text in texts.items():
+            for claim in ("1,000건", "550건", "450건", "13000", "몇 건뿐",
+                          "실제로 늘어난 종료 수는"):
+                self.assertNotIn(claim, text, name)
+            for folder in self.dirs:
+                self.assertIn(folder.name, text, name)
+            self.assertIn("/110)", text, name)
+        for count in ("계약 200건", "가입한 110건", "나머지 90건", "전체 200건"):
+            self.assertIn(count, texts["작은 표본"])
+        for count in ("계약 200,000건", "가입한 110,000건", "나머지 90,000건"):
+            self.assertIn(count, texts["큰 표본"])
+
+    def test_death_text_follows_expected_deaths(self):
+        small, large = (" ".join(compare._notes(s)[compare.DEATH])
+                        for s in (self.sample, self.large))
+        self.assertIn("분석할 수는 없다", small)
+        # 기대 300건: 1.96/√300 = 11%, 남 200건 14%, 여 100건 20%, 가입나이 47개로 나누면 6.4건
+        for part in ("300건", "약 11%", "200건", "약 14%", "100건", "약 20%", "6.4건",
+                     "나이별 사망률은 볼 수 없다"):
+            self.assertIn(part, large)
+
+    def test_shift_text_follows_power(self):
+        off, on = (" ".join(compare._notes(s)[compare.SHIFTED])
+                   for s in (self.sample, self.large))
+        self.assertIn("합계를 판정하지 않는다", off)
+        self.assertNotIn("PASS", off)
+        for power, part in ((0.7999, "79.9%라서 합계를 판정하지 않는다"),
+                            (0.80, "80.0%라서 합계를 판정한다"),
+                            (0.9999, "99.9% 이상이라서 합계를 판정한다"),
+                            (1.0, "99.9% 이상이라서 합계를 판정한다")):
+            notes = compare._notes(self.sample._replace(power=power))[compare.SHIFTED]
+            self.assertIn(part, " ".join(notes))
+        for part in ("합계를 판정한다", "80%", "실제 정기보험", "서로 다른 두 번의 확인이 아니다"):
+            self.assertIn(part, on)
+
+    def test_text_stays_true_when_rows_fail(self):
+        text = rendered(self.large_rows((3400, 3100)), self.large)      # 세 행 모두 FAIL
+        summary = text.split("## 요약")[1].split("\n## ")[0]
+        self.assertIn("FAIL 3", summary)
+        for item in ShiftJudgementTest.TOTALS:
+            self.assertIn(item, summary)
+        for claim in ("FAIL이 아니지만", "드물게 나오는"):
+            self.assertNotIn(claim, text)
+        passed = rendered(self.large_rows((3000, 4000)), self.large)
+        self.assertNotIn("FAIL인 행은", passed.split("\n## ")[1])
+
+    def test_large_shares_show_enough_digits(self):
+        # n=55,000이면 표준오차가 0.2%p라 소수 첫째 자리로는 구간의 안팎을 읽을 수 없다
+        row = compare._Share("절", "항목", 24_200, 55_000, 0.44, "-", "-").judge(0.95)
+        self.assertEqual((row.generated, row.expected, row.interval_95),
+                         ("44.00% (24,200/55,000)", "44.00%", "43.59% ~ 44.41%"))
+
+    def test_rows_are_read_one_by_one(self):
+        self.assertTrue(inspect.isgenerator(compare._read(self.dirs[0] / "events.csv")))
+
+    def run_large(self, dirs, out):
+        """(종료 코드, 표준출력, 표준오류)"""
+        stdout, stderr, code = io.StringIO(), io.StringIO(), 0
+        with (mock.patch.object(compare, "LARGE_DIRS", dirs),
+              mock.patch.object(compare, "LARGE_OUT", out),
+              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):
+            try:
+                compare.main(["--large"])
+            except SystemExit as e:
+                code = e.code
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_large_paths(self):
+        self.assertEqual(compare.LARGE_DIRS, tuple(
+            ROOT / "var" / "data" / f"full100k-{v}" for v in ("control", "shifted")))
+        self.assertEqual(compare.LARGE_OUT, ROOT / "results" / "comparison-100k.md")
+
+    def test_large_needs_data(self):
+        before = COMMITTED.read_bytes()
+        out = self.root / "missing.md"
+        partial = self.root / "partial"     # 쓰다가 멈춘 폴더에는 closes.csv가 없다
+        write_dataset(iter_dataset(2, 3, 990021, "shifted"), partial, "trial-v1")
+        (partial / "closes.csv").unlink()
+        nowhere = self.root / "nowhere"
+        for dirs in ((nowhere, nowhere), (self.dirs[0], nowhere), (self.dirs[0], partial)):
+            code, _, stderr = self.run_large(dirs, out)
+            self.assertEqual(code, 1)
+            self.assertIn("python3 generate.py --large", stderr)
+            self.assertEqual(len(stderr.splitlines()), 1)
+            self.assertFalse(out.exists())
+        self.assertEqual(COMMITTED.read_bytes(), before)
+
+    def test_large_writes_its_own_file(self):
+        before = COMMITTED.read_bytes()
+        out = self.root / "large.md"
+        code, stdout, _ = self.run_large(self.dirs, out)
+        self.assertEqual(code, 0)
+        self.assertIn(str(out), stdout)
+        self.assertIn("계약 200건", out.read_text(encoding="utf-8"))
+        self.assertEqual(COMMITTED.read_bytes(), before)
 
 
 if __name__ == "__main__":
