@@ -8,10 +8,14 @@
 3. `closes.csv`는 통제 파일이라 검사 없이 `closes`에 넣는다(데이터셋 폴더의 것만).
 
 규칙은 (이름, 대상 테이블, SQL 조건, 사유)의 목록이고, 적재 코드는 규칙 이름을 모른다.
+
+폴더나 파일이 없을 때, 규칙이 다루지 않는 잘못된 값, 통과한 계약·사건이 없는 담보·거래는
+격리하지 않고 `InputError`로 적재를 멈춘다.
 """
 import csv
 import json
 import sqlite3
+from datetime import date
 from pathlib import Path
 from typing import NamedTuple, Sequence
 
@@ -23,10 +27,15 @@ CLOSE_COLUMNS = ("close_id", "as_of_date", "close_type", "cutoff_at", "data_vers
                  "observation_start")
 
 
+class InputError(ValueError):
+    """입력이 잘못되어 마감할 수 없다."""
+
+
 class Source(NamedTuple):
     table: str          # 통과 테이블. staging은 stg_<table>, CSV는 <table>.csv
     columns: tuple      # CSV 업무 열(메타데이터 열은 META로 뒤에 붙는다)
     integers: tuple     # 통과 테이블에서 정수로 바꿀 열
+    dates: tuple        # 달력에 있는 날짜여야 하는 업무 열
     key: tuple          # 행 키(격리 row_key, 재전송 판정)
     loaded_at: str      # 이 행의 적재 시각 열
     order: str          # 처리 순서
@@ -38,19 +47,19 @@ SOURCES = (
             "sex", "term_months", "pay_months", "sum_insured_krw", "risk_class", "channel",
             "payment_method", "pricing_basis", "monthly_premium_krw"),
            ("entry_age", "term_months", "pay_months", "sum_insured_krw",
-            "monthly_premium_krw"),
+            "monthly_premium_krw"), ("issue_date", "birth_date"),
            ("policy_id",), "created_at", "created_at, policy_id, stg_id"),
     Source("coverages",
            ("policy_id", "coverage_id", "sum_insured_krw", "monthly_premium_krw"),
-           ("sum_insured_krw", "monthly_premium_krw"),
+           ("sum_insured_krw", "monthly_premium_krw"), (),
            ("policy_id", "coverage_id"), "created_at", "created_at, policy_id, coverage_id, stg_id"),
     Source("events",
            ("event_id", "policy_id", "event_type", "event_date", "loaded_at", "cause"),
-           (),
+           (), ("event_date",),
            ("event_id",), "loaded_at", "loaded_at, event_date, event_id, stg_id"),
     Source("transactions",
            ("event_id", "item", "amount_krw"),
-           ("amount_krw",),
+           ("amount_krw",), (),
            ("event_id", "item"), "created_at", "created_at, event_id, item, stg_id"),
 )
 _BY_TABLE = {s.table: s for s in SOURCES}
@@ -128,7 +137,7 @@ def _read_csv(path: Path, expected: tuple) -> list[dict]:
     with open(path, encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
         if tuple(reader.fieldnames or ()) != expected:
-            raise ValueError(f"{path}: 열이 {expected}가 아니다: {reader.fieldnames}")
+            raise InputError(f"{path}: 열이 {expected}가 아니다: {reader.fieldnames}")
         return list(reader)
 
 
@@ -144,8 +153,6 @@ def _stage(db, source: Source, path: Path) -> None:
 
 
 def _load_closes(db, path: Path) -> None:
-    if not path.exists():
-        return
     rows = _read_csv(path, CLOSE_COLUMNS)
     db.executemany(
         f"INSERT INTO closes ({', '.join(CLOSE_COLUMNS)})"
@@ -171,15 +178,31 @@ def _quarantine(db, source: Source, record: dict, hit: Rule) -> None:
          record[source.loaded_at], hit.name, hit.reason, json.dumps(raw, ensure_ascii=False)))
 
 
+def _is_date(value: str) -> bool:
+    """`YYYY-MM-DD`이고 달력에 있는 날짜인가."""
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
 def _accept(db, source: Source, record: dict) -> None:
     """통과 테이블에 넣는다. 같은 키의 행이 이미 있으면 같은 내용일 때만 재전송으로 센다."""
+    for column in source.dates:
+        if not _is_date(record[column]):
+            raise InputError(f"{source.table} {_row_key(source, record)}: {column}"
+                             f" '{record[column]}'은 달력에 있는 YYYY-MM-DD 날짜가 아니다")
     columns = source.columns + META
     stg = f"stg_{source.table}"
-    inserted = db.execute(
-        f"INSERT INTO {source.table} ({', '.join(columns)})"
-        f" SELECT {', '.join(_typed(source, c, stg) for c in columns)}"
-        f" FROM {stg} WHERE stg_id = ? ON CONFLICT DO NOTHING",
-        (record["stg_id"],)).rowcount
+    try:
+        inserted = db.execute(
+            f"INSERT INTO {source.table} ({', '.join(columns)})"
+            f" SELECT {', '.join(_typed(source, c, stg) for c in columns)}"
+            f" FROM {stg} WHERE stg_id = ? ON CONFLICT DO NOTHING",
+            (record["stg_id"],)).rowcount
+    except sqlite3.IntegrityError as e:
+        raise InputError(f"{source.table} {_row_key(source, record)}: 비어 있거나 허용하지 않는"
+                         f" 값이 있다({' '.join(str(e).split())})") from e
     if inserted:
         return
     same_key = " AND ".join(f"p.{k} = s.{k}" for k in source.key)
@@ -188,7 +211,7 @@ def _accept(db, source: Source, record: dict) -> None:
         f" WHERE s.stg_id = ? AND ({_differs(source, 'p', 's')})",
         (record["stg_id"],)).fetchone()
     if conflict is not None:
-        raise ValueError(f"{source.table} {_row_key(source, record)}: 같은 키로 내용이 다른 행이"
+        raise InputError(f"{source.table} {_row_key(source, record)}: 같은 키로 내용이 다른 행이"
                          " 왔는데 이를 거르는 규칙이 없다")
     db.execute(
         "INSERT INTO resends (source_table, row_key, load_batch_id, loaded_at)"
@@ -212,12 +235,42 @@ def _process(db, source: Source, after_stg_id: int) -> None:
             _quarantine(db, source, record, hit)
 
 
+def _check_files(dataset_dir: Path, extra_batches: Sequence[Path]) -> None:
+    """입력이 없는데 0건으로 마감하지 않도록, 읽기 전에 폴더와 파일이 있는지 본다."""
+    for folder in (dataset_dir, *extra_batches):
+        if not folder.is_dir():
+            raise InputError(f"{folder}: 폴더가 없다")
+    names = [f"{s.table}.csv" for s in SOURCES]
+    missing = [n for n in (*names, "closes.csv") if not (dataset_dir / n).is_file()]
+    if missing:
+        raise InputError(f"{dataset_dir}: 데이터셋에 필요한 파일이 없다: {', '.join(missing)}")
+    for folder in extra_batches:
+        if not any((folder / n).is_file() for n in names):
+            raise InputError(f"{folder}: 추가 배치에 원천 CSV가 하나도 없다({', '.join(names)})")
+
+
+def _check_orphans(db) -> None:
+    """통과한 담보에는 통과한 계약이, 통과한 거래에는 통과한 사건이 있어야 한다."""
+    for table, key, parent in (("coverages", "policy_id", "contracts"),
+                               ("transactions", "event_id", "events")):
+        source = _BY_TABLE[table]
+        rows = db.execute(
+            f"SELECT {', '.join(source.key)} FROM {table} AS t WHERE NOT EXISTS"
+            f" (SELECT 1 FROM {parent} AS p WHERE p.{key} = t.{key})"
+            f" ORDER BY {', '.join(source.key)}").fetchall()
+        if rows:
+            raise InputError(f"{table}: {parent}에 통과한 {key}가 없는 행이 {len(rows)}행 있다"
+                             f"(첫 행 {'|'.join(rows[0])})")
+
+
 def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> None:
     """데이터셋과 추가 배치를 staging에 넣고 규칙으로 통과·격리를 나눈다.
 
-    폴더에 없는 CSV는 건너뛴다(오류 배치는 계약·사건만 있다).
+    데이터셋 폴더에는 원천 CSV 4개와 closes.csv가 모두 있어야 한다. 추가 배치는 있는 CSV만
+    읽는다(오류 배치는 계약·사건만 있다). 실패하면 DB에 아무 행도 남기지 않는다.
     """
     dirs = [Path(dataset_dir), *(Path(d) for d in extra_batches)]
+    _check_files(dirs[0], dirs[1:])
     with db:
         starts = {s.table: db.execute(f"SELECT COALESCE(MAX(stg_id), 0) FROM stg_{s.table}")
                   .fetchone()[0] for s in SOURCES}
@@ -227,6 +280,7 @@ def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path
         _load_closes(db, Path(dataset_dir) / "closes.csv")
         for source in SOURCES:
             _process(db, source, starts[source.table])
+        _check_orphans(db)
 
 
 def batch_counts(db: sqlite3.Connection) -> list[tuple[str, int, int, int]]:

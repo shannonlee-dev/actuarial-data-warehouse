@@ -1,12 +1,18 @@
+import contextlib
 import csv
+import io
+import re
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from closing.close import (MOVEMENTS, closes, reclose_diff, rollforward, run_closes, snapshot,
-                           write_results)
+import close
+from closing.close import (MOVEMENTS, SAME_DAY_ORDER, closes, reclose_diff, rollforward,
+                           run_closes, snapshot, write_results)
 from closing.load import connect, load
+from generator import simulate
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXED20 = ROOT / "data" / "fixed20"
@@ -167,6 +173,16 @@ class FixedTwentyTests(unittest.TestCase):
                 self.assertTrue(row[column], column)
         self.assertIn("000000000004-0001", {r["event_id"] for r in rows})
 
+    def test_observation_end_is_last_valuation_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "fixed20"
+            shutil.copytree(FIXED20, out)
+            lines = (out / "closes.csv").read_text(encoding="utf-8").splitlines(keepends=True)
+            kept = [line for line in lines if not line.startswith("2025-06-30")]
+            (out / "closes.csv").write_text("".join(kept), encoding="utf-8", newline="")
+            run = run_closes(out)
+        self.assertEqual({row[-2] for row in run.handoff}, {"2025-03-31"})
+
     def test_double_coverage_counted_once(self):
         rows = [r for r in self.closed.snapshots["2025-06-30-reclose"]
                 if r.policy_id == "000000000014"]
@@ -212,6 +228,57 @@ class CutoffTests(unittest.TestCase):
     def test_cutoff_is_inclusive(self):
         self.assertTrue(self.q_in_force("2025-07-01T18:00:00+09:00"))
         self.assertFalse(self.q_in_force("2025-07-01T18:00:01+09:00"))
+
+
+class SameDayOrderTests(unittest.TestCase):
+    def test_three_copies_agree(self):
+        sql = (ROOT / "sql" / "status.sql").read_text(encoding="utf-8")
+        ranks = {kind: int(rank) for kind, rank in re.findall(r"WHEN '(\w+)' THEN (\d+)", sql)}
+        self.assertEqual(ranks, {kind: i for i, kind in enumerate(SAME_DAY_ORDER)})
+        self.assertEqual(simulate.SAME_DAY_ORDER, SAME_DAY_ORDER)
+
+
+class CliTests(unittest.TestCase):
+    """입력이 없으면 마감하지 않는다. 기본 출력 폴더를 임시 폴더로 바꿔 실행한다."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for name in ("fixed20", "fixed20-with-errors"):
+            shutil.copytree(ROOT / "results" / name, self.root / "results" / name)
+        patch = mock.patch.object(close, "ROOT", self.root)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def files(self):
+        return {p.relative_to(self.root): p.read_bytes()
+                for p in (self.root / "results").rglob("*") if p.is_file()}
+
+    def assert_fails(self, args, *words):
+        before = self.files()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                close.main([str(a) for a in args])
+        self.assertEqual(caught.exception.code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
+        for word in words:
+            self.assertIn(word, err.getvalue())
+        self.assertEqual(self.files(), before)
+
+    def test_mistyped_batch(self):
+        self.assert_fails([FIXED20, "--with", ROOT / "data" / "errors" / "BERR"], "BERR")
+
+    def test_mistyped_dataset(self):
+        self.assert_fails([ROOT / "data" / "fixed2O"], "fixed2O")
+
+    def test_dataset_without_events(self):
+        dataset = self.root / "data" / "fixed20"
+        shutil.copytree(FIXED20, dataset)
+        (dataset / "events.csv").unlink()
+        self.assert_fails([dataset], "events.csv")
 
 
 class RunTests(unittest.TestCase):

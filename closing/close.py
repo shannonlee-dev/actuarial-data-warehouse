@@ -14,12 +14,11 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple, Sequence
 
-from closing.load import SOURCES, connect, load
+from closing.load import SOURCES, InputError, connect, load
 
 ROOT = Path(__file__).resolve().parent.parent
 STATUS_SQL = ROOT / "sql" / "status.sql"
 KST = timezone(timedelta(hours=9))
-OBSERVATION_END = date(2025, 6, 30)
 
 MOVEMENTS = ("opening", "prior_correction", "new", "reinstatement", "surrender", "lapse",
              "death", "maturity", "paid_up", "closing")
@@ -258,11 +257,14 @@ def _check_timestamps(db) -> None:
         bad = db.execute(f"SELECT COUNT(*) FROM {s.table} WHERE {s.loaded_at} NOT GLOB ?",
                          (pattern,)).fetchone()[0]
         if bad:
-            raise ValueError(f"{s.table}.{s.loaded_at}: 형식이 다른 적재 시각 {bad}행")
+            raise InputError(f"{s.table}.{s.loaded_at}: 형식이 다른 적재 시각 {bad}행")
 
 
 def _handoff(db, closes_: Sequence[Close]) -> list[tuple]:
-    """마지막 재마감 cutoff까지 통과한 사건 전체와 계약 속성, 관찰 기간, 데이터 버전."""
+    """마지막 재마감 cutoff까지 통과한 사건 전체와 계약 속성, 관찰 기간, 데이터 버전.
+
+    관찰 종료일은 마감 목록의 마지막 평가일이다.
+    """
     starts = {c.observation_start for c in closes_}
     if len(starts) != 1:
         raise ValueError(f"마감 목록의 observation_start가 하나가 아니다: {sorted(starts)}")
@@ -274,7 +276,8 @@ def _handoff(db, closes_: Sequence[Close]) -> list[tuple]:
         f" COALESCE(e.cause, ''), {attributes}"
         " FROM events AS e JOIN contracts AS c ON c.policy_id = e.policy_id"
         " WHERE e.loaded_at <= ? ORDER BY e.event_id", (_timestamp(last.cutoff_at),)).fetchall()
-    tail = (last.observation_start.isoformat(), OBSERVATION_END.isoformat(), last.data_version)
+    observation_end = max(c.as_of_date for c in closes_)
+    tail = (last.observation_start.isoformat(), observation_end.isoformat(), last.data_version)
     return [tuple(r) + tail for r in rows]
 
 
