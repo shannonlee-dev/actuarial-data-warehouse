@@ -1,11 +1,16 @@
-"""SQL Server 실행 도구. SQLite와 따로 구현한 T-SQL로 같은 원천을 적재하고 격리한다.
+"""SQL Server 실행 도구. SQLite와 따로 구현한 T-SQL로 같은 원천을 마감하고 결과를 대조한다.
 
     python3 sqlserver.py up --accept-eula       # 컨테이너를 만들어 켠다
-    python3 sqlserver.py close <dataset_dir> [--with <batch_dir>]      # 적재와 격리까지 한다
+    python3 sqlserver.py close <dataset_dir> [--with <batch_dir>] [--out <dir>]
+    python3 sqlserver.py verify <dataset_dir> [--with <batch_dir>]     # 두 엔진의 결과를 견준다
     python3 sqlserver.py down                   # 이 도구가 만든 컨테이너만 지운다
 
-규칙과 값의 검사는 모두 `sqlserver/*.sql`에 있다. 이 파일은 CSV를 컨테이너에 복사하고, SQL을
-실행하고, 오류를 전한다. 접속은 `docker exec`로만 하고 포트를 열지 않는다. 비밀번호는
+규칙, 값의 검사, 마감 계산은 모두 `sqlserver/*.sql`에 있다. 이 파일은 CSV를 컨테이너에 복사하고,
+SQL을 실행하고, 보고 뷰의 행을 결과 CSV로 적고, 오류를 전한다. close의 기본 출력 폴더는
+`var/sqlserver/<실행 이름>`이다. verify는 같은 데이터를 SQLite(closing/)와 SQL Server로 각각 마감해
+결과 파일을 바이트로 견주고, 하나라도 다르면 종료 코드 1로 끝난다.
+
+접속은 `docker exec`로만 하고 포트를 열지 않는다. 비밀번호는
 `var/mssql.env`(권한 600)와 컨테이너 안에만 있고, 명령줄에는 나타나지 않는다.
 """
 import argparse
@@ -19,14 +24,18 @@ import subprocess
 import sys
 import tempfile
 import time
+from itertools import zip_longest
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Callable, Iterator, Sequence
 
-from closing.load import CLOSE_COLUMNS, META, SOURCES
+from closing.close import run_closes, write_results
+from closing.load import CLOSE_COLUMNS, META, SOURCES, InputError
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = ROOT / "sqlserver"
-LOAD_SCRIPTS = ("01_schema.sql", "02_load.sql", "03_quarantine.sql")
+LOAD_SCRIPTS = ("01_schema.sql", "02_load.sql")
+QUARANTINE_SCRIPTS = ("03_quarantine.sql",)
+CLOSE_SCRIPTS = ("04_close.sql", "05_report.sql")
 DATABASE_PREFIX = "actuary"
 LARGE_GROUP = 50_000      # 이어진 사건이 이보다 많으면 경고한다. 5만 행에 20초쯤 걸린다
 ENV_FILE = ROOT / "var" / "mssql.env"
@@ -46,7 +55,18 @@ SQLCMD = ('SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" exec /opt/mssql-tools18/bin/sqlcm
           "sqlcmd", "-S", "localhost", "-U", "sa", "-C", "-I", "-b", "-r1", "-f", "65001",
           "-y", "0")
 INPUT_ERROR = 50001         # clean.stop_load가 "입력이 잘못되었다"는 뜻으로 내는 번호
+CLOSE_ERROR = 50002         # calc.stop_close가 "마감 계산이 어긋났다"는 뜻으로 내는 번호
 WARNING = "경고: "          # 스크립트가 보내는 경고의 첫머리
+
+# bcp로 질의 결과의 바이트를 표준 출력에 그대로 흘린다. 서식 파일은 길이나 구분자를 붙이지 말라는
+# 뜻이다. bcp는 비밀번호를 환경변수로 받지 않으므로 표준 입력으로 준다. printf는 셸에 든 명령이라
+# 프로세스 목록에 나타나지 않는다. bcp의 안내는 오류 출력으로 보낸다.
+BCP = ("""exec 3>&1 1>&2
+format=$(mktemp); trap 'rm -f "$format"' EXIT
+printf '14.0\\n1\\n1 SQLBINARY 0 0 "" 1 record ""\\n' > "$format"
+printf '%s\\n' "$MSSQL_SA_PASSWORD" | /opt/mssql-tools18/bin/bcp "$2" queryout /dev/fd/3 \
+    -f "$format" -S localhost -d "$1" -U sa -u -a 32768""", "bcp")
+EXPORT_CHUNK = 1 << 22      # 내보낼 때 한 번에 읽는 바이트
 
 
 class ServerInputError(ValueError):
@@ -58,7 +78,7 @@ class ServerUnavailable(RuntimeError):
 
 
 class ServerError(RuntimeError):
-    """입력 탓이 아닌 SQL 실행 실패."""
+    """입력 탓이 아닌 SQL 실행 실패. 증감이 기말과 맞지 않는 것도 여기에 든다."""
 
 
 # ---------------------------------------------------------------- 컨테이너
@@ -190,6 +210,8 @@ def _output(result: subprocess.CompletedProcess) -> str:
                                 f" ({_one_line(result.stderr)})")
     if int(found[1]) == INPUT_ERROR:
         raise ServerInputError(_one_line(found[2]))
+    if int(found[1]) == CLOSE_ERROR:
+        raise ServerError(_one_line(found[2]))
     raise ServerError(f"SQL 실행 실패({found[1]}): {_one_line(found[2])}")
 
 
@@ -303,8 +325,13 @@ def _drop_sql(database: str) -> str:
             f" DROP DATABASE [{database}]; END;\nGO\n")
 
 
-def load_dataset(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> str:
-    """데이터셋과 추가 배치를 새 데이터베이스에 적재하고 격리한 뒤 그 이름을 돌려준다.
+def _scripts(names: Sequence[str]) -> str:
+    """이어 붙인 스크립트. 스크립트는 저마다 GO로 끝난다."""
+    return "".join((SCRIPTS / name).read_text(encoding="utf-8") for name in names)
+
+
+def _build(dataset_dir: Path, extra_batches: Sequence[Path], last_step: str) -> tuple[str, dict]:
+    """새 데이터베이스에서 last_step("격리"나 "마감")까지 한 뒤 (그 이름, 단계별 초)를 돌려준다.
 
     같은 이름의 데이터베이스는 지우고 다시 만든다. 멈추면 데이터베이스를 남기지 않는다.
     """
@@ -312,12 +339,16 @@ def load_dataset(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> str:
     dataset_dir, extra_batches = Path(dataset_dir), [Path(b) for b in extra_batches]
     database = _database_name(dataset_dir, extra_batches)
     folder = f"/tmp/load-{secrets.token_hex(8)}"
-    # sqlcmd를 한 번만 부르도록 이어 붙인다. 스크립트는 저마다 GO로 끝난다
-    sql = (f"{_drop_sql(database)}"
-           f"CREATE DATABASE [{database}] COLLATE Latin1_General_100_BIN2_UTF8;\n"
-           f"ALTER DATABASE [{database}] SET RECOVERY SIMPLE;\nGO\nUSE [{database}];\nGO\n"
-           + "".join((SCRIPTS / name).read_text(encoding="utf-8") for name in LOAD_SCRIPTS))
+    create = (f"{_drop_sql(database)}"
+              f"CREATE DATABASE [{database}] COLLATE Latin1_General_100_BIN2_UTF8;\n"
+              f"ALTER DATABASE [{database}] SET RECOVERY SIMPLE;\nGO\nUSE [{database}];\nGO\n")
+    steps = [("적재", "master", create + _scripts(LOAD_SCRIPTS)),
+             ("격리", database, _scripts(QUARANTINE_SCRIPTS))]
+    if last_step == "마감":
+        steps.append(("마감", database, _scripts(CLOSE_SCRIPTS) + "EXEC calc.run_closes;\nGO\n"))
+    seconds = {}
     try:
+        started = time.monotonic()
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 Path(tmp).chmod(0o755)
@@ -325,9 +356,13 @@ def load_dataset(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> str:
                 copied = _docker("cp", tmp, f"{CONTAINER}:{folder}")
             if copied.returncode:
                 raise ServerError(f"컨테이너에 복사하지 못했다: {_one_line(copied.stderr)}")
-            _output(_sqlcmd_with_warnings(
-                "master", sql, "-v", f"folder={folder}", f"batches={len(extra_batches)}",
-                f"large_group={LARGE_GROUP}"))
+            seconds["복사"] = time.monotonic() - started
+            for name, connect_to, sql in steps:
+                started = time.monotonic()
+                _output(_sqlcmd_with_warnings(
+                    connect_to, sql, "-v", f"folder={folder}", f"batches={len(extra_batches)}",
+                    f"large_group={LARGE_GROUP}"))
+                seconds[name] = time.monotonic() - started
         finally:
             _docker("exec", "--user", "0", CONTAINER, "rm", "-rf", folder)
     except ServerInputError as e:
@@ -339,35 +374,153 @@ def load_dataset(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> str:
     except BaseException:
         _run("master", _drop_sql(database))
         raise
-    return database
+    return database, seconds
 
 
-def row_counts(database: str) -> list[list[str]]:
-    """원천 테이블마다 (이름, 원천, 통과, 격리) 행 수. 통과에는 재전송이 들어 있다.
+def load_dataset(dataset_dir: Path, extra_batches: Sequence[Path] = ()) -> str:
+    """데이터셋과 추가 배치를 새 데이터베이스에 적재하고 격리한 뒤 그 이름을 돌려준다."""
+    return _build(dataset_dir, extra_batches, "격리")[0]
 
-    세 수를 서로 다른 테이블에서 센다. 그래야 원천 = 통과 + 격리가 검사가 된다.
+
+# ---------------------------------------------------------------- 마감과 내보내기
+def _rows(database: str, source: str, columns: Sequence[str]) -> Iterator[tuple[str, ...]]:
+    """보고 뷰의 행을 row_no 순서로 하나씩 내준다. 전체를 메모리에 올리지 않는다.
+
+    값마다 뒤에 NUL을 붙여 이어 받는다. 원천에 NUL이 있으면 적재가 멈추므로 값과 헷갈리지 않는다.
     """
-    def logged(log, table):
-        return f"(SELECT COUNT(*) FROM clean.{log} WHERE source_table = '{table}')"
+    values = ", CHAR(0), ".join(f"[{c}]" for c in columns)
+    sql = (f"SELECT CAST(CONCAT({values}, CHAR(0)) AS varbinary(max)) AS record"
+           f" FROM {source} ORDER BY row_no")
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as notes:
+        with subprocess.Popen(["docker", "exec", CONTAINER, "bash", "-c", *BCP, database, sql],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=notes) as process:
+            count, fields, rest = 0, [], b""
+            while chunk := process.stdout.read(EXPORT_CHUNK):
+                complete, nul, rest = (rest + chunk).rpartition(b"\0")
+                if nul:
+                    fields += complete.decode("utf-8").split("\0")
+                whole = len(fields) // len(columns)
+                yield from zip(*[iter(fields[:whole * len(columns)])] * len(columns))
+                count += whole
+                fields = fields[whole * len(columns):]
+        notes.seek(0)
+        text = notes.read()
+    copied = re.search(r"(\d+) rows copied", text)
+    # 중간에 끊긴 파일을 온전한 결과로 쓰지 않도록 서버가 보낸 행 수와 맞춘다
+    if process.returncode or copied is None or int(copied[1]) != count or fields or rest:
+        raise ServerError(f"{source}를 내보내지 못했다: {_one_line(text)}")
 
-    rows = " UNION ALL ".join(
-        f"SELECT '{t}' AS name, (SELECT COUNT(*) FROM src.{t}) AS source,"
-        f" (SELECT COUNT(*) FROM clean.{t}) + {logged('resends', t)} AS passed,"
-        f" {logged('quarantine', t)} AS quarantined" for t in (s.table for s in SOURCES))
-    return query(database, f"SELECT * FROM ({rows}) AS counts")
+
+def _export(database: str, out_dir: Path) -> None:
+    """보고 뷰를 결과 CSV로 적는다. 다 적은 다음에 out_dir로 옮긴다.
+
+    파일 이름은 closing/close.py의 write_results와 같다. 제목 줄은 뷰의 열 이름이다.
+    """
+    sources = {f"{name}.csv": f"report.{name}" for name in (
+        "close_summary", "rollforward", "reclose_diff", "quarantine", "handoff_events")}
+    for close_no, close_id in query(database, "SELECT close_no, close_id FROM calc.closes"):
+        if "/" in close_id:
+            raise ServerInputError(f"closes: '{close_id}'은 파일 이름에 쓸 수 없는 close_id다")
+        sources[f"snapshot_{close_id}.csv"] = f"report.snapshot({close_no})"
+    columns = {}
+    for name, column in query(database, """
+            SELECT OBJECT_NAME(object_id) AS name, c.name AS column_name FROM sys.columns AS c
+            WHERE OBJECT_SCHEMA_NAME(object_id) = 'report' AND c.name <> 'row_no'
+            ORDER BY object_id, column_id"""):
+        columns.setdefault(f"report.{name}", []).append(column)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out_dir, prefix=".writing-") as tmp:
+        for name, source in sources.items():
+            header = columns[source.partition("(")[0]]
+            with open(Path(tmp) / name, "w", encoding="utf-8", newline="") as f:
+                writer = csv.writer(f, lineterminator="\n")
+                writer.writerow(header)
+                writer.writerows(_rows(database, source, header))
+        for old in out_dir.glob("snapshot_*.csv"):
+            old.unlink()
+        for name in sources:
+            os.replace(Path(tmp) / name, out_dir / name)
+
+
+def _run_name(dataset_dir: Path, extra_batches: Sequence[Path]) -> str:
+    """결과 폴더 이름. 예: fixed20, fixed20+B-ERR"""
+    return "+".join(Path(d).resolve().name for d in (dataset_dir, *extra_batches))
+
+
+def close_dataset(dataset_dir: Path, extra_batches: Sequence[Path],
+                  out_dir: Path) -> dict[str, float]:
+    """SQL Server에서 마감하고 결과 CSV를 out_dir에 쓴다. 단계별로 걸린 초를 돌려준다.
+
+    이전 실행의 스냅샷 파일은 지운다. 데이터베이스는 살펴볼 수 있게 남긴다.
+    """
+    database, seconds = _build(dataset_dir, extra_batches, "마감")
+    started = time.monotonic()
+    _export(database, Path(out_dir))
+    seconds["내보내기"] = time.monotonic() - started
+    return seconds
+
+
+# ---------------------------------------------------------------- 대조
+def compare_results(expected: Path, actual: Path) -> list[str]:
+    """두 결과 폴더에서 다른 파일마다 이름과 첫 차이. 파일과 바이트가 모두 같으면 빈 목록이다."""
+    differences = []
+    names = {p.name for folder in (expected, actual) for p in Path(folder).iterdir()}
+    for name in sorted(names):
+        paths = Path(expected) / name, Path(actual) / name
+        if not all(p.is_file() for p in paths):
+            engine = "SQL Server" if paths[0].is_file() else "SQLite"
+            differences.append(f"{name}: {engine} 쪽에 없다")
+            continue
+        with open(paths[0], "rb") as a, open(paths[1], "rb") as b:
+            for number, (left, right) in enumerate(zip_longest(a, b, fillvalue=b""), start=1):
+                if left != right:
+                    differences.append(f"{name}: {number}번째 줄이 다르다."
+                                       f" SQLite {left.decode('utf-8', 'replace')[:300]!r},"
+                                       f" SQL Server {right.decode('utf-8', 'replace')[:300]!r}")
+                    break
+    return differences
+
+
+def _seconds_text(seconds: dict[str, float]) -> str:
+    return ", ".join(f"{name} {value:.1f}초" for name, value in seconds.items())
+
+
+def verify(dataset_dir: Path, extra_batches: Sequence[Path] = (),
+           tell: Callable[[str], None] = lambda line: None) -> list[str]:
+    """두 엔진으로 각각 마감해 결과를 견준다. 다른 파일의 이름과 첫 차이, 같으면 빈 목록.
+
+    결과를 서로 옮기거나 맞추지 않는다. tell에는 걸린 시간과 견준 파일 수를 알린다.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        expected, actual = Path(tmp) / "sqlite", Path(tmp) / "sqlserver"
+        # 서버가 꺼져 있으면 SQLite로 오래 계산하기 전에 알 수 있도록 서버부터 돌린다
+        tell(f"SQL Server: {_seconds_text(close_dataset(dataset_dir, extra_batches, actual))}")
+        started = time.monotonic()
+        write_results(run_closes(Path(dataset_dir), extra_batches), expected)
+        tell(f"SQLite: 전체 {time.monotonic() - started:.1f}초")
+        differences = compare_results(expected, actual)
+        files = list(expected.iterdir())
+        tell(f"견준 파일 {len(files)}개, {sum(f.stat().st_size for f in files):,}바이트")
+    return differences
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(description="SQL Server에서 원천을 적재하고 격리한다.")
+    parser = argparse.ArgumentParser(description="SQL Server에서 마감하고 SQLite 결과와 대조한다.")
     commands = parser.add_subparsers(dest="command", required=True)
     up_parser = commands.add_parser("up", help="컨테이너를 만들어 켠다")
     up_parser.add_argument("--accept-eula", action="store_true",
                            help="SQL Server Developer Edition 사용권에 동의한다")
     commands.add_parser("down", help="이 도구가 만든 컨테이너와 비밀번호 파일을 지운다")
-    close_parser = commands.add_parser("close", help="원천을 적재하고 격리한다")
-    close_parser.add_argument("dataset_dir", type=Path)
-    close_parser.add_argument("--with", dest="batches", type=Path, action="append", default=[],
-                              help="함께 적재할 추가 배치 폴더(여러 번 줄 수 있다)")
+    close_parser = commands.add_parser("close", help="SQL Server에서 마감하고 결과 CSV를 쓴다")
+    verify_parser = commands.add_parser("verify", help="두 엔진의 결과 파일을 바이트로 견준다")
+    for command in (close_parser, verify_parser):
+        command.add_argument("dataset_dir", type=Path)
+        command.add_argument("--with", dest="batches", type=Path, action="append", default=[],
+                             help="함께 적재할 추가 배치 폴더(여러 번 줄 수 있다)")
+    close_parser.add_argument("--out", type=Path,
+                              help="결과 폴더. 이 폴더에 있던 snapshot_*.csv는 지우고 새로 쓴다")
     args = parser.parse_args(argv)
 
     try:
@@ -379,12 +532,28 @@ def main(argv=None) -> None:
             print(f"SQL Server가 켜졌다({CONTAINER})")
         elif args.command == "down":
             print(f"{CONTAINER}를 지웠다" if down() else f"{CONTAINER}가 없다. 지울 것이 없다")
+        elif args.command == "close":
+            name = _run_name(args.dataset_dir, args.batches)
+            out = args.out or ROOT / "var" / "sqlserver" / name
+            seconds = close_dataset(args.dataset_dir, args.batches, out)
+            with open(out / "close_summary.csv", encoding="utf-8", newline="") as f:
+                closes = list(csv.DictReader(f))
+            print(f"{name} 마감 {len(closes)}건 → {out}")
+            print(_seconds_text(seconds))
+            for row in closes:
+                print(f"{row['close_id']:<22} {row['status']}  원천 {row['source_rows']:>7}"
+                      f"  통과 {row['passed_rows']:>7}  격리 {row['quarantined_rows']:>5}"
+                      f"  유지 {row['in_force']:>6}  납입 중 {row['paying']:>6}"
+                      f"  {int(row['paying_premium_krw']):>14,}원")
         else:
-            database = load_dataset(args.dataset_dir, args.batches)
-            print(f"{database}에 적재하고 격리했다. 마감 계산은 아직 없다")
-            for table, source, passed, quarantined in row_counts(database):
-                print(f"{table:<12}  원천 {source:>8}  통과 {passed:>8}  격리 {quarantined:>6}")
-    except (ServerInputError, ServerUnavailable, ServerError) as e:
+            name = _run_name(args.dataset_dir, args.batches)
+            differences = verify(args.dataset_dir, args.batches,
+                                 tell=lambda line: print(line, flush=True))
+            if differences:
+                parser.exit(1, "".join(f"{line}\n" for line in differences))
+            print(f"{name}: 두 엔진의 결과가 바이트까지 같다")
+    # OSError: 결과 폴더에 쓸 수 없거나 디스크가 찼을 때
+    except (InputError, ServerInputError, ServerUnavailable, ServerError, OSError) as e:
         parser.exit(1, f"{_one_line(str(e))}\n")
 
 

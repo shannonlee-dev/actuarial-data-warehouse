@@ -1,4 +1,4 @@
-"""SQL Server 적재·격리가 SQLite 쪽(closing/load.py)과 같은지 본다.
+"""SQL Server의 적재·격리·마감이 SQLite 쪽(closing/)과 같은지 본다.
 
 `CommandTests`는 서버 없이 돈다. 나머지는 컨테이너가 켜져 있을 때만 돌고, 꺼져 있으면 켜는
 명령을 알리며 건너뛴다.
@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import sqlserver
-from closing.close import _check_timestamps
+from closing.close import _check_timestamps, run_closes, write_results
 from closing.load import CLOSE_COLUMNS, META, RULES, SOURCES, InputError, connect, load
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,6 +92,32 @@ class CommandTests(unittest.TestCase):
         result = self.run_tool("close", str(FIXED20),
                                docker_error="Error: No such object: actuary-warehouse-mssql")
         self.assert_one_line_failure(result, "python3 sqlserver.py up --accept-eula")
+
+    def test_verify_without_container(self):
+        result = self.run_tool("verify", str(FIXED20), docker_error="Error: No such object: x")
+        self.assert_one_line_failure(result, "python3 sqlserver.py up --accept-eula")
+
+    def test_compare_results_names_the_changed_file(self):
+        files = {"a.csv": "x\n1\n2\n", "b.csv": "가\n", "c.csv": "c\n"}
+        for changes, words in (
+                ({}, []),
+                ({"a.csv": "x\n1\n3\n"}, ["a.csv: 3번째 줄"]),
+                ({"a.csv": "x\n1\n2"}, ["a.csv: 3번째 줄"]),           # 끝 줄바꿈만 다르다
+                ({"a.csv": "x\n1\n2\n\n"}, ["a.csv: 4번째 줄"]),
+                ({"b.csv": "나\n", "c.csv": ""}, ["b.csv: 1번째 줄", "c.csv: 1번째 줄"]),
+                ({"b.csv": None}, ["b.csv: SQL Server 쪽에 없다"]),
+                ({"d.csv": ""}, ["d.csv: SQLite 쪽에 없다"])):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as tmp:
+                folders = Path(tmp) / "sqlite", Path(tmp) / "sqlserver"
+                for folder, contents in zip(folders, (files, {**files, **changes})):
+                    folder.mkdir()
+                    for name, text in contents.items():
+                        if text is not None:
+                            (folder / name).write_bytes(text.encode())
+                found = sqlserver.compare_results(*folders)
+                self.assertEqual(len(found), len(words), found)
+                for line, word in zip(found, words):
+                    self.assertTrue(line.startswith(word), line)
 
     def test_down_touches_only_its_own_container(self):
         # 진짜 비밀번호 파일을 지우지 않도록 이 프로세스 안에서 경로를 바꿔 부른다
@@ -192,6 +218,30 @@ def server_state(dataset, batches=()):
     return {t: rows if t in LOGS else sorted(rows, key=repr) for t, rows in state.items()}
 
 
+# ---------------------------------------------------------------- 두 엔진의 마감 결과
+def read_results(folder):
+    return {p.name: p.read_bytes() for p in folder.iterdir()}
+
+
+def sqlite_results(dataset, batches, out):
+    """결과 파일마다 바이트. 마감이 멈추면 그 까닭(ValueError)."""
+    try:
+        write_results(run_closes(dataset, batches), out)
+    except ValueError as e:
+        return e
+    return read_results(out)
+
+
+def server_results(dataset, batches, out):
+    """sqlite_results와 같은 모양. 멈추면 ServerInputError나 ServerError."""
+    databases.add(sqlserver._database_name(dataset, batches))
+    try:
+        sqlserver.close_dataset(dataset, batches, out)
+    except (sqlserver.ServerInputError, sqlserver.ServerError) as e:
+        return e
+    return read_results(out)
+
+
 # ---------------------------------------------------------------- 무작위 오류
 TYPES = ("lapse", "reinstatement", "surrender", "death", "maturity", "premium", "paid_up", "issue",
          "")
@@ -261,6 +311,57 @@ def random_worlds(rng, folder, worlds):
     rng.shuffle(events)
     for table, rows in (("contracts", contracts), ("coverages", coverages), ("events", events)):
         write_source(folder, table, rows)
+
+
+def random_histories(rng, folder, size):
+    """가입 사건이 있는 계약 size건의 무작위 이력. 두 엔진이 모두 끝까지 마감할 수 있다.
+
+    사건일을 평가일 둘레의 몇 날에서 골라 같은 날 사건이 자주 겹치고, 적재 시각은 마감 시각의
+    앞, 같은 때, 뒤에 고루 놓인다. 가입이 가장 늦게 적재되는 계약도 있다.
+    """
+    shutil.copytree(FIXED20, folder)
+    contracts, coverages = read_source(FIXED20, "contracts"), read_source(FIXED20, "coverages")
+    events = read_source(FIXED20, "events")
+    days = ("2024-12-30", "2024-12-31", "2025-01-01", "2025-02-10", "2025-03-30", "2025-03-31",
+            "2025-04-01", "2025-05-10", "2025-06-29", "2025-06-30", "2025-07-01")
+    cutoffs = [row["cutoff_at"] for row in read_closes(FIXED20)]
+    loads = [day + at for day in days for at in ("T07:00:00+09:00", "T23:00:00+09:00")]
+    loads += cutoffs * 3 + [c.replace("18:00:00", "18:00:01") for c in cutoffs]
+    kinds = ("lapse", "reinstatement", "surrender", "death", "maturity", "premium", "paid_up")
+    for n in range(size):
+        policy_id, issued = f"H{n:05}", rng.choice(days[:-3])
+        contracts.append({**contracts[0], "policy_id": policy_id, "issue_date": issued,
+                          "monthly_premium_krw": str(1000 + 7 * n)})
+        coverages.append({**coverages[0], "policy_id": policy_id})
+        history = [("issue", issued)]
+        history += [(kind, rng.choice([d for d in days if d >= issued]))
+                    for kind in rng.choices(kinds, (8, 8, 1, 1, 1, 2, 3), k=rng.randint(0, 9))]
+        rng.shuffle(history)
+        # 실효가 먼저 적재되어야 부활이 규칙을 지난다. 넷 가운데 셋은 일어난 순서로 적재한다
+        if rng.random() < 0.75:
+            history.sort(key=lambda h: (h[1], h[0] != "issue", h[0] == "reinstatement"))
+        times = sorted(rng.choices(loads, k=len(history)))
+        for i, ((kind, day), loaded_at) in enumerate(zip(history, times)):
+            events.append(event(f"{policy_id}-{rng.randint(0, 9)}{i}", policy_id, kind, day,
+                                max(loaded_at, f"{day}T07:00:00+09:00")))
+    rng.shuffle(events)
+    for table, rows in (("contracts", contracts), ("coverages", coverages), ("events", events)):
+        write_source(folder, table, rows)
+
+
+def read_closes(folder):
+    with open(folder / "closes.csv", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def write_closes(folder, rows):
+    """rows는 (close_id, as_of_date, close_type, cutoff_at)나 거기에 observation_start를 더한 것."""
+    with open(folder / "closes.csv", "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(CLOSE_COLUMNS)
+        for close_id, as_of, kind, cutoff, *start in rows:
+            writer.writerow([close_id, as_of, kind, cutoff, f"v-{close_id}",
+                             *(start or ["2024-10-01"])])
 
 
 @unittest.skipUnless(sqlserver.is_up(), f"SQL Server가 꺼져 있다. 켜는 명령: {sqlserver.UP}")
@@ -407,20 +508,367 @@ class ServerTests(unittest.TestCase):
                 self.assertIsInstance(actual, dict)
                 self.assertFalse(expected == actual, "틀린 방법을 찾아내지 못했다")
 
-    def test_close_command_prints_row_counts(self):
-        out = io.StringIO()
+    # ------------------------------------------------------------ 마감
+    def close_both(self, inputs):
+        """이름마다 (데이터셋, 배치들)을 두 엔진으로 마감한 결과. 서버 쪽은 여섯 개씩 함께 돌린다."""
+        out = Path(tempfile.mkdtemp(dir=self.tmp))
+        with ThreadPoolExecutor(6) as pool:
+            server = {name: pool.submit(server_results, *given, out / f"server{i}")
+                      for i, (name, given) in enumerate(inputs.items())}
+            return {name: (sqlite_results(*given, out / f"sqlite{i}"), server[name].result())
+                    for i, (name, given) in enumerate(inputs.items())}
+
+    def assert_files_equal(self, expected, actual):
+        self.assertIsInstance(expected, dict, expected)
+        self.assertIsInstance(actual, dict, actual)
+        self.assertEqual(sorted(expected), sorted(actual))
+        for name in expected:
+            self.assertTrue(expected[name] == actual[name], f"{name}의 바이트가 다르다")
+
+    def closed(self, dataset=FIXED20, batches=()):
+        """SQL Server에서 마감하고 (데이터베이스, 결과 폴더)를 돌려준다."""
+        out = Path(tempfile.mkdtemp(dir=self.tmp))
+        database = sqlserver._database_name(dataset, batches)
+        databases.add(database)
+        sqlserver.close_dataset(dataset, batches, out)
+        return database, out
+
+    def wrong_close(self, name, old, new):
+        """04_close.sql의 old를 new로 바꾼 스크립트 폴더를 쓰게 한다."""
+        original = (sqlserver.SCRIPTS / "04_close.sql").read_text(encoding="utf-8")
+        self.assertIn(old, original)
+        scripts = self.tmp / name
+        shutil.copytree(sqlserver.SCRIPTS, scripts)
+        (scripts / "04_close.sql").write_text(original.replace(old, new), encoding="utf-8")
+        return mock.patch.object(sqlserver, "SCRIPTS", scripts)
+
+    def test_results_are_byte_identical(self):
+        inputs = {"fixed20": (FIXED20, ()), "+B-ERR": (FIXED20, [B_ERR]),
+                  "+B-HIST": (FIXED20, [B_HIST]), "dev100": (ROOT / "data" / "dev100", ())}
+        for name, (expected, actual) in self.close_both(inputs).items():
+            with self.subTest(dataset=name):
+                self.assert_files_equal(expected, actual)
+                self.assertEqual(len(actual), 5 + len(read_closes(inputs[name][0])))
+
+    def test_fixed20_hand_calculated_values(self):
+        """docs/fixed20-expected.md의 손계산값. SQLite를 부르지 않는다."""
+        database, _ = self.closed()
+        members = {"2024-12-31": "ADEHIJKLMNOPRS", "2025-03-31": "ABEFLMNORS"}
+        ids = {**{c: c for c in "ABC"},
+               **{c: f"{n:012}" for n, c in enumerate("DEFGHIJKLMNOPQRST", start=4)}}
+        for close_id, letters, paying, premium in (
+                ("2024-12-31-initial", members["2024-12-31"], 14, 226500),
+                ("2024-12-31-reclose", members["2024-12-31"], 14, 226500),
+                ("2025-03-31-initial", members["2025-03-31"], 10, 170400),
+                ("2025-03-31-reclose", members["2025-03-31"], 10, 170400),
+                ("2025-06-30-initial", "ABCEFGJLNRS", 10, 170400),
+                ("2025-06-30-reclose", "ACEFGJNQRS", 9, 137800)):
+            with self.subTest(close=close_id):
+                rows = sqlserver.query(database, f"""
+                    SELECT c.policy_id, s.paying, s.monthly_premium_krw
+                    FROM calc.snapshots AS s JOIN calc.closes AS k ON k.close_no = s.close_no
+                    JOIN clean.contracts AS c ON c.seq = s.contract_seq
+                    WHERE k.close_id = '{close_id}' AND s.in_force = 1""")
+                self.assertEqual({r[0] for r in rows}, {ids[c] for c in letters})
+                self.assertEqual(sum(r[1] == "True" for r in rows), paying)
+                self.assertEqual(sum(int(r[2]) for r in rows), premium)
+
+        movements = ("opening", "prior_correction", "new", "reinstatement", "surrender", "lapse",
+                     "death", "maturity", "paid_up", "closing")
+        first_quarter = ((14, 226500), (0, 0), (2, 35900), (0, 0), (2, 31000), (2, 27000),
+                         (1, 16000), (1, 0), (0, 18000), (10, 170400))
+        for close_id, expected in {
+                "2025-03-31-initial": first_quarter, "2025-03-31-reclose": first_quarter,
+                "2025-06-30-initial": ((10, 170400), (-1, -19000), (2, 42000), (1, 13000),
+                                       (1, 11000), (0, 0), (0, 0), (0, 0), (0, 25000),
+                                       (11, 170400)),
+                "2025-06-30-reclose": ((10, 170400), (-1, -19000), (3, 50400), (1, 13000),
+                                       (2, 31000), (0, 0), (1, 21000), (0, 0), (0, 25000),
+                                       (10, 137800))}.items():
+            with self.subTest(rollforward=close_id):
+                rows = sqlserver.query(database, "SELECT movement, [count], premium_krw"
+                                                 " FROM report.rollforward"
+                                                 f" WHERE close_id = '{close_id}' ORDER BY row_no")
+                self.assertEqual([(m, int(n), int(float(p))) for m, n, p in rows],
+                                 [(m, *v) for m, v in zip(movements, expected)])
+        self.assertEqual(
+            sqlserver.query(database, "SELECT policy_id, initial_in_force, reclose_in_force,"
+                                      " initial_premium, reclose_premium, cause_event_ids"
+                                      " FROM report.reclose_diff ORDER BY row_no"),
+            [[pid, before, after, old, new, f"{pid}-{number}"]
+             for pid, before, after, old, new, number in sorted([
+                 (ids["B"], "True", "False", "20000", "0", "0002"),
+                 (ids["L"], "True", "False", "21000", "0", "0002"),
+                 (ids["Q"], "False", "True", "0", "8400", "0001")])])
+
+    def test_random_histories_close_the_same(self):
+        rng = random.Random(990201)
+        inputs = {}
+        for number in range(10):
+            batch = self.tmp / f"batch{number}"
+            random_batch(rng, batch)
+            inputs[number] = (FIXED20, [batch])
+        histories = self.tmp / "histories"
+        random_histories(rng, histories, 1500)
+        inputs["histories"] = (histories, ())
+        closed = 0
+        for name, (expected, actual) in self.close_both(inputs).items():
+            with self.subTest(name=name):
+                if isinstance(expected, dict):
+                    closed += 1
+                    self.assert_files_equal(expected, actual)
+                else:
+                    self.assertIsInstance(actual, (sqlserver.ServerInputError,
+                                                   sqlserver.ServerError))
+        self.assertGreaterEqual(closed, 6)
+
+        # 모든 증감 항목, 두 방향의 정정과 재마감 차이가 나와야 시험이 된다
+        expected = sqlite_results(histories, (), self.tmp / "again")
+        rows = list(csv.DictReader(io.StringIO(expected["rollforward.csv"].decode())))
+        self.assertTrue(all(any(int(r["count"]) or int(r["premium_krw"]) for r in rows
+                                if r["movement"] == m) for m in {r["movement"] for r in rows}))
+        diffs = list(csv.DictReader(io.StringIO(expected["reclose_diff.csv"].decode())))
+        self.assertEqual({(r["initial_in_force"], r["reclose_in_force"]) for r in diffs},
+                         {("0", "1"), ("1", "0"), ("1", "1")})
+        self.assertTrue(any(";" in r["cause_event_ids"] for r in diffs))
+
+        # 일부러 틀리게 고친 마감은 이 데이터에서 드러나야 한다
+        for name, stops, old, new in (
+                ("유지 중인 계약의 부활도 센다", True, "WHERE r.sets_in_force <> r.in_force_before",
+                 "WHERE r.sets_in_force <> r.in_force_before OR r.event_type = 'reinstatement'"),
+                ("끝난 계약의 종료도 센다", True, "WHERE r.sets_in_force <> r.in_force_before",
+                 "WHERE r.sets_in_force <> r.in_force_before OR r.sets_in_force = 0"),
+                ("납입완료 뒤에도 보험료를 뺀다", True, "IIF(r.paid_up_before = 1, 0, ",
+                 "IIF(1 = 0, 0, "),
+                ("증감만 같은 날 부활을 실효 뒤에 둔다", True,
+                 "ORDER BY e.event_date, t.same_day_order,\n                                       CAST",
+                 "ORDER BY e.event_date, IIF(t.same_day_order = 3, 9, t.same_day_order),"
+                 "\n                                       CAST"),
+                ("마감 시각과 같으면 뺀다", True, "loaded_at <= @cutoff", "loaded_at < @cutoff"),
+                ("같은 날 부활을 실효 뒤에 둔다", False, "('reinstatement', 3,",
+                 "('reinstatement', 9,"),
+                ("차이의 원인에 보험료 납입을 뺀다", False,
+                 "WHERE e.event_date <= @as_of AND e.loaded_at > @initial_cutoff",
+                 "WHERE e.event_type <> 'premium' AND e.event_date <= @as_of"
+                 " AND e.loaded_at > @initial_cutoff")):
+            with self.subTest(wrong=name), self.wrong_close(name, old, new):
+                actual = server_results(histories, (), self.tmp / f"out-{name}")
+                if stops:
+                    self.assertIsInstance(actual, sqlserver.ServerError)
+                    self.assertIn("증감이 맞지 않는다", str(actual))
+                else:
+                    self.assertIsInstance(actual, dict, actual)
+                    self.assertNotEqual(expected, actual)
+
+    def test_close_lists_agree(self):
+        """마감 목록의 모양에 따라 기초와 비교 대상이 달라진다."""
+        def at(day, clock="18:00:00", offset="+09:00"):
+            return f"2025-{day}T{clock}{offset}"
+
+        q1, q2 = "2025-03-31", "2025-06-30"
+        closes = {
+            "1차 하나": [("a", q2, "initial", at("07-01"))],
+            "재마감 하나": [("a", q2, "reclose", at("07-03"))],
+            "종류가 다른 앞 마감": [("a", q1, "initial", at("04-01")), ("b", q2, "reclose", at("07-03"))],
+            "재마감이 없는 두 1차": [("b", q2, "initial", at("07-01")), ("a", q2, "initial", at("07-02"))],
+            "기초 후보가 둘": [("a", q1, "initial", at("04-01")), ("b", q1, "initial", at("04-11")),
+                         ("c", q2, "initial", at("07-01"))],
+            "기초 후보의 시각이 같음": [("b", q1, "initial", at("04-11")),
+                              ("a", q1, "initial", at("04-11", "09:00:00", "+00:00")),
+                              ("c", q2, "initial", at("07-01")), ("d", q2, "reclose", at("07-03"))],
+            "시간대가 섞여 글자 순서와 시각 순서가 다름": [
+                ("a", q1, "reclose", at("04-02", "00:00:00", "-12:00")),
+                ("b", q1, "reclose", at("04-02", "01:00:00", "+14:00")),
+                ("c", q2, "reclose", at("07-02", "23:00:00", "-12:00")),
+                ("d", q2, "reclose", at("07-03", "00:00:00", "+14:00"))],
+            "직전 마감이 더 늦게 끊김": [
+                ("a", q1, "initial", at("07-03")), ("b", q2, "initial", at("04-02"))],
+            "재마감이 1차보다 먼저 끊김": [
+                ("a", q2, "initial", at("07-03")), ("b", q2, "reclose", at("07-01"))],
+            "가입 전의 빈 마감": [("a", "2010-01-01", "initial", at("07-01")),
+                           ("b", q2, "initial", at("07-01")),
+                           ("c", "2010-01-01", "reclose", at("07-03"))],
+            "글자 순서의 번호": [("Z", q1, "initial", at("04-01")), ("가 ", q2, "initial", at("07-01")),
+                          ("a", q1, "reclose", at("04-03")), ('b,"', q2, "reclose", at("07-03"))]}
+        stops = {
+            "재마감이 있는 두 1차": [("a", q2, "initial", at("07-01")), ("b", q2, "initial", at("07-02")),
+                            ("c", q2, "reclose", at("07-03"))],
+            "관찰 시작일이 둘": [("a", q1, "initial", at("04-01"), "2024-10-01"),
+                          ("b", q2, "initial", at("07-01"), "2024-11-01")]}
+        inputs = {}
+        for name, rows in {**closes, **stops}.items():
+            inputs[name] = (self.dataset(), ())
+            write_closes(inputs[name][0], rows)
+        for name, (expected, actual) in self.close_both(inputs).items():
+            with self.subTest(closes=name):
+                if name in closes:
+                    self.assert_files_equal(expected, actual)
+                else:
+                    self.assertIsInstance(expected, ValueError)
+                    self.assertIsInstance(actual, sqlserver.ServerInputError)
+
+    def test_odd_values_are_written_alike(self):
+        """따옴표, 쉼표, 줄바꿈, 끝 빈칸, 아주 긴 원인 목록, bigint를 넘는 합계."""
+        dataset = self.dataset()
+        odd = '한글 😀 "따옴표", 쉼표\n줄\r끝\\\x1f;'
+        tables = {t: read_source(dataset, t) for t in ("contracts", "coverages", "events")}
+        for row in (*tables["contracts"], *tables["coverages"]):
+            if row["policy_id"] == "000000000014":
+                row["policy_id"] = odd
+        for policy_id in (odd + " ", "Z", "a", "가", "😀"):
+            tables["contracts"].append({**tables["contracts"][0], "policy_id": policy_id,
+                                        "issue_date": "2025-06-01", "channel": odd,
+                                        "monthly_premium_krw": "9223372036854775807"})
+            tables["coverages"].append({**tables["coverages"][0], "policy_id": policy_id})
+            tables["events"].append(event(f"{policy_id}-1", policy_id, "issue", "2025-06-01"))
+        for row in tables["events"]:
+            if row["policy_id"] == "000000000014":
+                row["policy_id"] = odd
+        tables["events"].append(event(f"{odd}-9", odd, "surrender", "2025-06-02"))
+        tables["events"] += [event(f"가{n:03}{'나' * 100}", odd, "premium", "2025-06-01")
+                             for n in range(120)]
+        tables["events"].append(event(odd, "없음", odd, odd))
+        for table, rows in tables.items():
+            write_source(dataset, table, rows)
+        expected, actual = self.close_both({"odd": (dataset, ())})["odd"]
+        self.assert_files_equal(expected, actual)
+        with open(self.tmp / "diff.csv", "wb+") as f:
+            f.write(actual["reclose_diff.csv"])
+        with open(self.tmp / "diff.csv", encoding="utf-8", newline="") as f:
+            causes = {r["policy_id"]: r["cause_event_ids"] for r in csv.DictReader(f)}
+        self.assertGreater(len(causes[odd].encode()), 30000)
+        # 재마감: 손계산값 137,800원에서 해약한 N의 17,900원이 빠지고 새 계약 다섯이 더해진다
+        total = 137800 - 17900 + 5 * 9223372036854775807
+        self.assertIn(f",{total}\n".encode(), actual["close_summary.csv"])
+        self.assertIn(b"-19000", actual["rollforward.csv"])
+
+    def test_rejected_close_list_leaves_no_plan(self):
+        # 멈춘 뒤 다시 불러도 비교 대상을 찾지 못한 목록으로 마감하지 않는다
+        database = sqlserver.load_dataset(FIXED20)
+        databases.add(database)
+        sqlserver._run(database, sqlserver._scripts(sqlserver.CLOSE_SCRIPTS)
+                       + "UPDATE clean.closes SET as_of_date = '2025-06-30' WHERE seq = 1;")
+        for _ in range(2):
+            with self.assertRaisesRegex(sqlserver.ServerInputError, "1차 마감이 둘 이상"):
+                sqlserver._run(database, "EXEC calc.run_closes;")
+        self.assertEqual(sqlserver.query(database, "SELECT close_no FROM calc.closes"), [])
+
+    def test_snapshot_is_not_rebuilt(self):
+        database, _ = self.closed()
+        tables = ("closes", "snapshots", "rollforward", "reclose_diff")
+
+        def stored():
+            return [sqlserver.query(database, f"SELECT * FROM calc.{t}") for t in tables]
+
+        before = stored()
+        # 이미 마감한 평가일의 A 계약을 끝내는 사건이 마감 시각 전에 적재된 것처럼 들어온다
+        sqlserver._run(database, """
+            INSERT INTO clean.events
+            SELECT 1000, contract_seq, 'NEW', policy_id, 'surrender', '2024-12-01',
+                   '2024-12-02T07:00:00+09:00', NULL, as_of_date, source_system, load_batch_id,
+                   created_at, data_version
+            FROM clean.events WHERE seq = (
+                SELECT MIN(e.seq) FROM clean.events AS e JOIN calc.snapshots AS s
+                    ON s.contract_seq = e.contract_seq AND s.close_no = 6 AND s.in_force = 1);""")
+        changed = sqlserver.query(database, """
+            SELECT s.contract_seq FROM calc.snapshots AS s JOIN calc.closes AS c
+                ON c.close_no = s.close_no
+            CROSS APPLY calc.status(c.as_of_date, c.cutoff_at) AS n
+            WHERE n.contract_seq = s.contract_seq AND n.in_force <> s.in_force""")
+        self.assertTrue(changed, "새 사건이 상태를 바꾸지 않아 시험이 되지 않는다")
+        sqlserver._run(database, "EXEC calc.run_closes; EXEC calc.make_snapshot 1;"
+                                 " EXEC calc.make_snapshot 6; EXEC calc.make_rollforward 6;"
+                                 " EXEC calc.make_reclose_diff 6;")
+        self.assertEqual(stored(), before)
+
+    def test_unbalanced_rollforward_stops(self):
+        database, _ = self.closed()
+        # 저장된 마감본 한 줄이 바뀌면 기말로도, 다음 마감의 기초로도 드러난다
+        for changed, checked in ((5, 5), (3, 5)):
+            with self.subTest(changed=changed, checked=checked):
+                sqlserver._run(database, f"""
+                    DELETE FROM calc.rollforward WHERE close_no = {checked};
+                    UPDATE TOP (1) calc.snapshots SET monthly_premium_krw += 1
+                    WHERE close_no = {changed} AND paying = 1;""")
+                with self.assertRaisesRegex(sqlserver.ServerError, "2025-06-30-initial: 증감이 맞지"):
+                    sqlserver._run(database, "EXEC calc.run_closes;")
+                self.assertEqual(sqlserver.query(database, "SELECT movement FROM calc.rollforward"
+                                                           f" WHERE close_no = {checked}"), [])
+                sqlserver._run(database, f"""
+                    UPDATE s SET monthly_premium_krw = c.monthly_premium_krw
+                    FROM calc.snapshots AS s JOIN clean.contracts AS c ON c.seq = s.contract_seq
+                    WHERE s.close_no = {changed} AND s.paying = 1;
+                    EXEC calc.run_closes;""")
+
+        # 가입 사건보다 먼저 일어난 실효는 두 엔진의 증감을 모두 어긋나게 한다. 아무것도 남기지 않는다
+        dataset, out = self.dataset(), self.tmp / "out"
+        events = read_source(dataset, "events")
+        for event_id, changes in (
+                ("000000000009-0001", {"event_date": "2025-02-05",
+                                       "loaded_at": "2025-02-05T07:00:00+09:00"}),
+                ("000000000009-0002", {"loaded_at": "2025-02-06T07:00:00+09:00"})):
+            next(e for e in events if e["event_id"] == event_id).update(changes)
+        write_source(dataset, "events", events)
+        with self.assertRaisesRegex(ValueError, "증감 공식이 맞지 않는다"):
+            run_closes(dataset)
+        with self.assertRaisesRegex(sqlserver.ServerError, "증감이 맞지 않는다"):
+            sqlserver.close_dataset(dataset, (), out)
+        self.assertFalse(out.exists())
+        name = sqlserver._database_name(dataset, ())
+        self.assertEqual(sqlserver.query("master", "SELECT name FROM sys.databases"
+                                                   f" WHERE name = '{name}'"), [])
+
+    def test_verify_reports_difference(self):
+        databases.add(sqlserver._database_name(FIXED20, ()))
+        self.assertEqual(sqlserver.verify(FIXED20, ()), [])
+        out, err = io.StringIO(), io.StringIO()
+        with (self.wrong_close("wrong", "('reinstatement', 3, 1,    'reinstatement')",
+                               "('reinstatement', 3, 0,    'reinstatement')"),
+              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+              self.assertRaises(SystemExit) as end):
+            sqlserver.main(["verify", str(FIXED20)])
+        self.assertEqual(end.exception.code, 1)
+        self.assertNotIn("같다", out.getvalue())
+        self.assertEqual([line.split(":")[0] for line in err.getvalue().splitlines()],
+                         ["close_summary.csv", "rollforward.csv", "snapshot_2025-06-30-initial.csv",
+                          "snapshot_2025-06-30-reclose.csv"])
+
+    def test_close_command_writes_results(self):
+        databases.add(sqlserver._database_name(FIXED20, [B_ERR]))
+        out_dir, out = self.tmp / "results", io.StringIO()
+        out_dir.mkdir()
+        (out_dir / "snapshot_old.csv").touch()              # 이전 실행의 마감본은 지운다
+        args = ["close", str(FIXED20), "--with", str(B_ERR), "--out", str(out_dir)]
         with contextlib.redirect_stdout(out):
-            sqlserver.main(["close", str(FIXED20), "--with", str(B_ERR)])
-        self.assertEqual([re.findall(r"\w+", line) for line in out.getvalue().splitlines()[1:]], [
-            ["contracts", "원천", "24", "통과", "20", "격리", "4"],
-            ["coverages", "원천", "21", "통과", "21", "격리", "0"],
-            ["events", "원천", "65", "통과", "36", "격리", "29"],
-            ["transactions", "원천", "4", "통과", "4", "격리", "0"]])
+            sqlserver.main(args)
+        lines = out.getvalue().splitlines()
+        self.assertIn(str(out_dir), lines[0])
+        self.assertRegex(lines[1], r"^복사 [\d.]+초, 적재 .*초, 격리 .*초, 마감 .*초, 내보내기 .*초$")
+        self.assertRegex(lines[-1], r"^2025-06-30-reclose +보류 +원천 +\d+ .* 유지 +10 ")
+        written = read_results(out_dir)
+        self.assertEqual(len(written), 11)
+        self.assertNotIn("snapshot_old.csv", written)
+        # 멈추면 한 줄로 알리고 앞서 쓴 결과를 그대로 둔다
+        args[1] = str(self.tmp / "없음")
         with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as end:
-            sqlserver.main(["close", str(self.tmp / "없음")])
+            sqlserver.main(args)
         self.assertEqual(end.exception.code, 1)
         self.assertEqual(err.getvalue().count("\n"), 1)
         self.assertIn(str(self.tmp / "없음"), err.getvalue())
+        self.assertEqual(read_results(out_dir), written)
+
+    def test_broken_export_is_not_written(self):
+        database, out = self.closed()
+        before = read_results(out)
+        real = sqlserver.BCP
+        # 서버가 보낸 행 수보다 적게 받았다. 끝에서 3바이트를 잃은 경우와 한 행을 통째로 잃은 경우
+        for name, cut in (("끊긴 행", "head -c -3"), ("빠진 행", "tail -z -n +5")):
+            script = real[0].replace("exec 3>&1 1>&2", f"exec 3> >({cut} >&1) 1>&2")
+            self.assertNotEqual(script, real[0])
+            with (self.subTest(name), mock.patch.object(sqlserver, "BCP", (script, real[1])),
+                  self.assertRaisesRegex(sqlserver.ServerError, "내보내지 못했다.*6 rows copied")):
+                sqlserver._export(database, out)
+            self.assertEqual(read_results(out), before)
 
     def test_users_own_database_is_left_alone(self):
         with mock.patch.object(sqlserver, "DATABASE_PREFIX", USER_PREFIX):
