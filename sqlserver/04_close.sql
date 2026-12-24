@@ -6,8 +6,14 @@
 --   calc.reclose_diff  1차 마감과 재마감이 다른 계약, 그 차이를 만든 늦은 사건
 --
 -- 기말은 평가일까지의 사건에서 마지막 상태를 읽은 것이고(calc.status), 증감은 기간 중 사건을 순서대로
--- 적용하며 센 것이다(calc.period_movements). 기말 - 기초로 증감을 구하지 않는다. 구하는 길이
--- 다르므로 "기초 + 증감 = 기말"이 두 계산을 서로 확인하는 검사가 된다.
+-- 적용하며 센 것이다(calc.period_movements). 기말 - 기초로 증감을 구하지 않는다. 사건의 순서와 효과도
+-- 양쪽에 따로 적었다. 그래서 한쪽만 기간 중 사건을 잘못 다뤄 건수나 보험료 합계가 달라지면
+-- "기초 + 증감 = 기말"이 어긋나 마감이 멈춘다.
+--
+-- 이 검사로 드러나지 않는 것도 있다. 두 계산은 통과한 사건, 계약 보험료, 마감 시각을 함께 쓰고,
+-- 재생의 출발 상태와 전기 정정은 마감본처럼 calc.status로 구한다. 여기가 틀리거나 양쪽을 똑같이
+-- 틀리게 적으면 증감은 맞을 수 있다. 직전 마감이 없는 첫 마감에는 증감이 없어 검사도 없다. 그런
+-- 잘못은 SQLite 결과와 견주는 sqlserver.py verify로 찾는다.
 --
 -- 마감 시각이 지나 적재된 사건은 그 마감에 넣지 않는다. 시각은 모두 YYYY-MM-DDThh:mm:ss+09:00이라
 -- 글자로 견주어도 된다. 계약은 업무 번호(policy_id) 대신 clean.contracts.seq로 잇는다.
@@ -15,24 +21,25 @@ CREATE SCHEMA calc;
 GO
 
 -- ================================================================ 기준표
--- 사건 종류. 같은 날 여러 사건이 있으면 same_day_order가 작은 것부터 적용한다.
+-- 마감본이 보는 사건 종류. 같은 날 여러 사건이 있으면 same_day_order가 작은 것부터 적용한다.
 -- in_force_after는 적용한 뒤 유지(1)인지 소멸(0)인지이고, 유지 여부와 무관한 사건은 NULL이다.
+-- 증감 재생(calc.period_movements)은 이 표를 읽지 않고 순서와 효과를 스스로 적는다. 하나로 합치면
+-- 여기의 잘못이 양쪽에 똑같이 들어가 증감 검사로 드러나지 않는다.
 CREATE TABLE calc.event_types (
     event_type varchar(13) NOT NULL PRIMARY KEY,
     same_day_order int NOT NULL UNIQUE,
-    in_force_after bit NULL,
-    movement varchar(16) NULL                   -- 증감표의 항목. 보험료 납입은 증감이 아니다
+    in_force_after bit NULL
 );
 
-INSERT INTO calc.event_types (event_type, same_day_order, in_force_after, movement) VALUES
-    ('issue',         0, 1,    'new'),
-    ('premium',       1, NULL, NULL),
-    ('paid_up',       2, NULL, 'paid_up'),
-    ('reinstatement', 3, 1,    'reinstatement'),
-    ('lapse',         4, 0,    'lapse'),
-    ('surrender',     5, 0,    'surrender'),
-    ('death',         6, 0,    'death'),
-    ('maturity',      7, 0,    'maturity');
+INSERT INTO calc.event_types (event_type, same_day_order, in_force_after) VALUES
+    ('issue',         0, 1),
+    ('premium',       1, NULL),
+    ('paid_up',       2, NULL),
+    ('reinstatement', 3, 1),
+    ('lapse',         4, 0),
+    ('surrender',     5, 0),
+    ('death',         6, 0),
+    ('maturity',      7, 0);
 
 -- 증감표의 항목. 건수와 보험료는 유출도 양수로 적고, 더할지 뺄지는 sign이 정한다.
 -- 정정(prior_correction)만 음수일 수 있다.
@@ -253,15 +260,30 @@ GO
 -- 출발 상태는 이번 마감 시각까지 알려진 사건으로 다시 본 직전 평가일의 상태다.
 CREATE FUNCTION calc.period_movements (@previous_as_of date, @as_of date, @cutoff varchar(25))
 RETURNS TABLE AS RETURN
-WITH period_events AS (
-    SELECT e.contract_seq, e.event_id, e.event_type, t.movement, t.in_force_after,
+-- 재생이 쓰는 같은 날 순서, 적용한 뒤의 유지 여부, 증감표의 항목. 마감본의 calc.event_types와 일부러
+-- 따로 적는다. 보험료 납입은 증감이 아니다
+WITH replay_rules AS (
+    SELECT event_type, apply_order, leaves_in_force, movement
+    FROM (VALUES
+        ('issue',         0, 1,    'new'),
+        ('premium',       1, NULL, NULL),
+        ('paid_up',       2, NULL, 'paid_up'),
+        ('reinstatement', 3, 1,    'reinstatement'),
+        ('lapse',         4, 0,    'lapse'),
+        ('surrender',     5, 0,    'surrender'),
+        ('death',         6, 0,    'death'),
+        ('maturity',      7, 0,    'maturity')
+    ) AS v (event_type, apply_order, leaves_in_force, movement)
+),
+period_events AS (
+    SELECT e.contract_seq, e.event_id, e.event_type, r.movement, r.leaves_in_force,
            COALESCE(s.issued, 0) AS issued_at_start, COALESCE(s.in_force, 0) AS in_force_at_start,
            COALESCE(s.paid_up, 0) AS paid_up_at_start,
            ROW_NUMBER() OVER (PARTITION BY e.contract_seq
-                              ORDER BY e.event_date, t.same_day_order,
+                              ORDER BY e.event_date, r.apply_order,
                                        CAST(e.event_id AS varbinary(400))) AS event_no
     FROM clean.events AS e
-    JOIN calc.event_types AS t ON t.event_type = e.event_type
+    JOIN replay_rules AS r ON r.event_type = e.event_type
     LEFT JOIN calc.status(@previous_as_of, @cutoff) AS s ON s.contract_seq = e.contract_seq
     WHERE e.event_type <> 'premium' AND e.event_date > @previous_as_of
       AND e.event_date <= @as_of AND e.loaded_at <= @cutoff
@@ -281,7 +303,7 @@ earlier AS (
 effect AS (
     SELECT *, CASE WHEN event_type = 'issue' AND issued_before = 1 THEN NULL
                    WHEN event_type = 'reinstatement' AND issued_before = 0 THEN NULL
-                   ELSE in_force_after END AS sets_in_force
+                   ELSE leaves_in_force END AS sets_in_force
     FROM earlier
 ),
 -- 이 사건 직전에 유지 중이었는가. 상태를 정한 마지막 사건을 따르고, 없으면 출발 상태다

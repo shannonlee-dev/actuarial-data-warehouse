@@ -8,7 +8,7 @@
 규칙, 값의 검사, 마감 계산은 모두 `sqlserver/*.sql`에 있다. 이 파일은 CSV를 컨테이너에 복사하고,
 SQL을 실행하고, 보고 뷰의 행을 결과 CSV로 적고, 오류를 전한다. close의 기본 출력 폴더는
 `var/sqlserver/<실행 이름>`이다. verify는 같은 데이터를 SQLite(closing/)와 SQL Server로 각각 마감해
-결과 파일을 바이트로 견주고, 하나라도 다르면 종료 코드 1로 끝난다.
+결과 파일을 바이트로 견주고, 하나라도 다르거나 한쪽이라도 멈추면 종료 코드 1로 끝난다.
 
 접속은 `docker exec`로만 하고 포트를 열지 않는다. 비밀번호는
 `var/mssql.env`(권한 600)와 컨테이너 안에만 있고, 명령줄에는 나타나지 않는다.
@@ -20,6 +20,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
 from closing.close import run_closes, write_results
-from closing.load import CLOSE_COLUMNS, META, SOURCES, InputError
+from closing.load import CLOSE_COLUMNS, META, SOURCES
 
 ROOT = Path(__file__).resolve().parent
 SCRIPTS = ROOT / "sqlserver"
@@ -66,6 +67,11 @@ format=$(mktemp); trap 'rm -f "$format"' EXIT
 printf '14.0\\n1\\n1 SQLBINARY 0 0 "" 1 record ""\\n' > "$format"
 printf '%s\\n' "$MSSQL_SA_PASSWORD" | /opt/mssql-tools18/bin/bcp "$2" queryout /dev/fd/3 \
     -f "$format" -S localhost -d "$1" -U sa -u -a 32768""", "bcp")
+# 이번 실행의 사본을 지운다. 강제로 끝난 실행은 사본을 남기므로 하루 넘은 것도 함께 지운다. 동시에
+# 도는 다른 실행의 사본은 하루가 되지 않아 남는다.
+REMOVE_COPIES = """rm -rf "$1"
+find /tmp -maxdepth 1 -type d -regextype posix-extended -regex '/tmp/load-[0-9a-f]{16}' \\
+    -mmin +1440 -exec rm -rf {} +"""
 EXPORT_CHUNK = 1 << 22      # 내보낼 때 한 번에 읽는 바이트
 
 
@@ -79,6 +85,10 @@ class ServerUnavailable(RuntimeError):
 
 class ServerError(RuntimeError):
     """입력 탓이 아닌 SQL 실행 실패. 증감이 기말과 맞지 않는 것도 여기에 든다."""
+
+
+class EngineStopped(RuntimeError):
+    """대조하는 두 엔진 가운데 한쪽이나 양쪽이 마감을 마치지 못했다. 문구에 어느 쪽인지 적는다."""
 
 
 # ---------------------------------------------------------------- 컨테이너
@@ -364,7 +374,7 @@ def _build(dataset_dir: Path, extra_batches: Sequence[Path], last_step: str) -> 
                     f"large_group={LARGE_GROUP}"))
                 seconds[name] = time.monotonic() - started
         finally:
-            _docker("exec", "--user", "0", CONTAINER, "rm", "-rf", folder)
+            _docker("exec", "--user", "0", CONTAINER, "bash", "-c", REMOVE_COPIES, "rm", folder)
     except ServerInputError as e:
         _run("master", _drop_sql(database))
         # 컨테이너 안의 폴더 번호(0/, 1/…)를 원래 폴더로 바꿔 알린다
@@ -491,15 +501,28 @@ def verify(dataset_dir: Path, extra_batches: Sequence[Path] = (),
            tell: Callable[[str], None] = lambda line: None) -> list[str]:
     """두 엔진으로 각각 마감해 결과를 견준다. 다른 파일의 이름과 첫 차이, 같으면 빈 목록.
 
-    결과를 서로 옮기거나 맞추지 않는다. tell에는 걸린 시간과 견준 파일 수를 알린다.
+    결과를 서로 옮기거나 맞추지 않는다. tell에는 걸린 시간과 견준 파일 수를 알린다. 한쪽이 멈춰도
+    다른 쪽까지 돌려, 어느 엔진이 왜 멈췄는지를 EngineStopped로 알린다.
     """
+    stopped = {}
     with tempfile.TemporaryDirectory() as tmp:
         expected, actual = Path(tmp) / "sqlite", Path(tmp) / "sqlserver"
         # 서버가 꺼져 있으면 SQLite로 오래 계산하기 전에 알 수 있도록 서버부터 돌린다
-        tell(f"SQL Server: {_seconds_text(close_dataset(dataset_dir, extra_batches, actual))}")
+        try:
+            tell(f"SQL Server: {_seconds_text(close_dataset(dataset_dir, extra_batches, actual))}")
+        except (ServerInputError, ServerError, OSError) as e:
+            stopped["SQL Server"] = e
         started = time.monotonic()
-        write_results(run_closes(Path(dataset_dir), extra_batches), expected)
-        tell(f"SQLite: 전체 {time.monotonic() - started:.1f}초")
+        try:
+            write_results(run_closes(Path(dataset_dir), extra_batches), expected)
+            tell(f"SQLite: 전체 {time.monotonic() - started:.1f}초")
+        except (ValueError, OSError, sqlite3.Error) as e:
+            stopped["SQLite"] = e
+        if len(stopped) == 2:
+            raise EngineStopped("두 엔진이 모두 멈췄다. "
+                                + " ".join(f"{engine}: {e}" for engine, e in stopped.items()))
+        for engine, e in stopped.items():
+            raise EngineStopped(f"{engine}만 멈췄다: {e}") from e
         differences = compare_results(expected, actual)
         files = list(expected.iterdir())
         tell(f"견준 파일 {len(files)}개, {sum(f.stat().st_size for f in files):,}바이트")
@@ -553,7 +576,7 @@ def main(argv=None) -> None:
                 parser.exit(1, "".join(f"{line}\n" for line in differences))
             print(f"{name}: 두 엔진의 결과가 바이트까지 같다")
     # OSError: 결과 폴더에 쓸 수 없거나 디스크가 찼을 때
-    except (InputError, ServerInputError, ServerUnavailable, ServerError, OSError) as e:
+    except (ServerInputError, ServerUnavailable, ServerError, EngineStopped, OSError) as e:
         parser.exit(1, f"{_one_line(str(e))}\n")
 
 

@@ -22,7 +22,8 @@ from pathlib import Path
 from unittest import mock
 
 import sqlserver
-from closing.close import _check_timestamps, run_closes, write_results
+from closing.close import (EXITS, SAME_DAY_ORDER, _check_timestamps, run_closes,
+                           write_results)
 from closing.load import CLOSE_COLUMNS, META, RULES, SOURCES, InputError, connect, load
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -147,6 +148,26 @@ class CommandTests(unittest.TestCase):
             "mcr.microsoft.com/mssql/server@sha256:"
             "aa8b3d8c1fcfbc2613c30c9f47df4cdb83cca7d1af3793809be23d9268dc8aff"))
         self.assertNotRegex(command, r"(^| )(-p|-P|--publish|-v|--volume|--mount)\b")
+
+
+# 마감본과 증감 재생이 따로 적은 부활의 순서와 효과. 한쪽이나 양쪽을 틀리게 고칠 때 쓴다
+SNAPSHOT_REINSTATEMENT = "('reinstatement', 3, 1)"
+REPLAY_REINSTATEMENT = "('reinstatement', 3, 1,    'reinstatement')"
+
+
+class SameDayOrderTests(unittest.TestCase):
+    def test_snapshot_and_replay_copies_agree(self):
+        """마감본과 증감 재생은 사건의 순서와 효과를 따로 적는다. 두 사본은 SQLite 쪽과도 같다."""
+        sql = (sqlserver.SCRIPTS / "04_close.sql").read_text(encoding="utf-8")
+        table = re.search(r"INSERT INTO calc\.event_types .*?;", sql, re.S)[0]
+        replay = re.search(r"CREATE FUNCTION calc\.period_movements .*?\nGO\n", sql, re.S)[0]
+        expected = [(kind, str(i), "0" if kind in EXITS else
+                     "1" if kind in ("issue", "reinstatement") else "NULL")
+                    for i, kind in enumerate(SAME_DAY_ORDER)]
+        for name, text in (("마감본", table), ("재생", replay)):
+            with self.subTest(copy=name):
+                self.assertEqual(re.findall(r"\('(\w+)',\s*(\d+),\s*(0|1|NULL)\b", text), expected)
+        self.assertNotRegex(replay, r"(FROM|JOIN) calc\.event_types")
 
 
 # ---------------------------------------------------------------- 두 엔진의 결과
@@ -533,13 +554,15 @@ class ServerTests(unittest.TestCase):
         sqlserver.close_dataset(dataset, batches, out)
         return database, out
 
-    def wrong_close(self, name, old, new):
-        """04_close.sql의 old를 new로 바꾼 스크립트 폴더를 쓰게 한다."""
-        original = (sqlserver.SCRIPTS / "04_close.sql").read_text(encoding="utf-8")
-        self.assertIn(old, original)
+    def wrong_close(self, name, *changes):
+        """04_close.sql에서 (고칠 글, 바꿀 글)을 모두 바꾼 스크립트 폴더를 쓰게 한다."""
+        text = (sqlserver.SCRIPTS / "04_close.sql").read_text(encoding="utf-8")
+        for old, new in changes:
+            self.assertIn(old, text)
+            text = text.replace(old, new)
         scripts = self.tmp / name
         shutil.copytree(sqlserver.SCRIPTS, scripts)
-        (scripts / "04_close.sql").write_text(original.replace(old, new), encoding="utf-8")
+        (scripts / "04_close.sql").write_text(text, encoding="utf-8")
         return mock.patch.object(sqlserver, "SCRIPTS", scripts)
 
     def test_results_are_byte_identical(self):
@@ -640,18 +663,12 @@ class ServerTests(unittest.TestCase):
                  "WHERE r.sets_in_force <> r.in_force_before OR r.sets_in_force = 0"),
                 ("납입완료 뒤에도 보험료를 뺀다", True, "IIF(r.paid_up_before = 1, 0, ",
                  "IIF(1 = 0, 0, "),
-                ("증감만 같은 날 부활을 실효 뒤에 둔다", True,
-                 "ORDER BY e.event_date, t.same_day_order,\n                                       CAST",
-                 "ORDER BY e.event_date, IIF(t.same_day_order = 3, 9, t.same_day_order),"
-                 "\n                                       CAST"),
                 ("마감 시각과 같으면 뺀다", True, "loaded_at <= @cutoff", "loaded_at < @cutoff"),
-                ("같은 날 부활을 실효 뒤에 둔다", False, "('reinstatement', 3,",
-                 "('reinstatement', 9,"),
                 ("차이의 원인에 보험료 납입을 뺀다", False,
                  "WHERE e.event_date <= @as_of AND e.loaded_at > @initial_cutoff",
                  "WHERE e.event_type <> 'premium' AND e.event_date <= @as_of"
                  " AND e.loaded_at > @initial_cutoff")):
-            with self.subTest(wrong=name), self.wrong_close(name, old, new):
+            with self.subTest(wrong=name), self.wrong_close(name, (old, new)):
                 actual = server_results(histories, (), self.tmp / f"out-{name}")
                 if stops:
                     self.assertIsInstance(actual, sqlserver.ServerError)
@@ -659,6 +676,37 @@ class ServerTests(unittest.TestCase):
                 else:
                     self.assertIsInstance(actual, dict, actual)
                     self.assertNotEqual(expected, actual)
+
+    def test_one_wrong_copy_unbalances_the_rollforward(self):
+        """부활의 순서나 효과를 한쪽 사본만 틀리면 SQLite와 견주지 않아도 마감이 멈춘다."""
+        # 6/10 실효가 먼저 적재되고 6/1 실효가 늦게 와서, 같은 날 부활과 실효가 모두 규칙을 지난다
+        pid, batch = "000000000014", self.tmp / "same-day"
+        write_source(batch, "events", [
+            event("S1", pid, "lapse", "2025-06-10", "2025-06-11T07:00:00+09:00"),
+            event("S2", pid, "lapse", "2025-06-01", "2025-06-12T07:00:00+09:00"),
+            event("S3", pid, "reinstatement", "2025-06-10", "2025-06-13T07:00:00+09:00")])
+        given = FIXED20, [batch]
+        expected, actual = self.close_both({"given": given})["given"]
+        self.assert_files_equal(expected, actual)
+        self.assertEqual(actual["quarantine.csv"].count(b"\n"), 1, "격리되어 시험이 되지 않는다")
+
+        for mistake, order, effect in (("부활이 계약을 되살리지 않음", 3, 0),
+                                       ("부활을 같은 날 실효 뒤에 적용", 9, 1)):
+            snapshot = (SNAPSHOT_REINSTATEMENT, f"('reinstatement', {order}, {effect})")
+            replay = (REPLAY_REINSTATEMENT,
+                      f"('reinstatement', {order}, {effect}, 'reinstatement')")
+            for side, changes in (("마감본", [snapshot]), ("재생", [replay])):
+                with (self.subTest(mistake=mistake, side=side),
+                      self.wrong_close(f"{mistake}-{side}", *changes)):
+                    actual = server_results(*given, self.tmp / f"out-{mistake}-{side}")
+                    self.assertIsInstance(actual, sqlserver.ServerError)
+                    self.assertIn("증감이 맞지 않는다", str(actual))
+            # 양쪽을 똑같이 틀리면 증감은 맞는다. 그런 잘못은 SQLite 결과와 견주어야 드러난다
+            with (self.subTest(mistake=mistake, side="양쪽"),
+                  self.wrong_close(f"{mistake}-양쪽", snapshot, replay)):
+                actual = server_results(*given, self.tmp / f"out-{mistake}-양쪽")
+                self.assertIsInstance(actual, dict, actual)
+                self.assertNotEqual(expected, actual)
 
     def test_close_lists_agree(self):
         """마감 목록의 모양에 따라 기초와 비교 대상이 달라진다."""
@@ -781,6 +829,18 @@ class ServerTests(unittest.TestCase):
                                  " EXEC calc.make_reclose_diff 6;")
         self.assertEqual(stored(), before)
 
+    def unbalanced_dataset(self):
+        """가입 사건보다 먼저 일어난 실효가 있어 증감과 기말이 어긋나는 데이터셋."""
+        dataset = self.dataset()
+        events = read_source(dataset, "events")
+        for event_id, changes in (
+                ("000000000009-0001", {"event_date": "2025-02-05",
+                                       "loaded_at": "2025-02-05T07:00:00+09:00"}),
+                ("000000000009-0002", {"loaded_at": "2025-02-06T07:00:00+09:00"})):
+            next(e for e in events if e["event_id"] == event_id).update(changes)
+        write_source(dataset, "events", events)
+        return dataset
+
     def test_unbalanced_rollforward_stops(self):
         database, _ = self.closed()
         # 저장된 마감본 한 줄이 바뀌면 기말로도, 다음 마감의 기초로도 드러난다
@@ -800,15 +860,8 @@ class ServerTests(unittest.TestCase):
                     WHERE s.close_no = {changed} AND s.paying = 1;
                     EXEC calc.run_closes;""")
 
-        # 가입 사건보다 먼저 일어난 실효는 두 엔진의 증감을 모두 어긋나게 한다. 아무것도 남기지 않는다
-        dataset, out = self.dataset(), self.tmp / "out"
-        events = read_source(dataset, "events")
-        for event_id, changes in (
-                ("000000000009-0001", {"event_date": "2025-02-05",
-                                       "loaded_at": "2025-02-05T07:00:00+09:00"}),
-                ("000000000009-0002", {"loaded_at": "2025-02-06T07:00:00+09:00"})):
-            next(e for e in events if e["event_id"] == event_id).update(changes)
-        write_source(dataset, "events", events)
+        # 이력이 어긋나 두 엔진의 증감이 모두 맞지 않으면 아무것도 남기지 않는다
+        dataset, out = self.unbalanced_dataset(), self.tmp / "out"
         with self.assertRaisesRegex(ValueError, "증감 공식이 맞지 않는다"):
             run_closes(dataset)
         with self.assertRaisesRegex(sqlserver.ServerError, "증감이 맞지 않는다"):
@@ -822,8 +875,8 @@ class ServerTests(unittest.TestCase):
         databases.add(sqlserver._database_name(FIXED20, ()))
         self.assertEqual(sqlserver.verify(FIXED20, ()), [])
         out, err = io.StringIO(), io.StringIO()
-        with (self.wrong_close("wrong", "('reinstatement', 3, 1,    'reinstatement')",
-                               "('reinstatement', 3, 0,    'reinstatement')"),
+        with (self.wrong_close("wrong", *((old, old.replace("3, 1", "3, 0")) for old in (
+                  SNAPSHOT_REINSTATEMENT, REPLAY_REINSTATEMENT))),
               contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
               self.assertRaises(SystemExit) as end):
             sqlserver.main(["verify", str(FIXED20)])
@@ -832,6 +885,51 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([line.split(":")[0] for line in err.getvalue().splitlines()],
                          ["close_summary.csv", "rollforward.csv", "snapshot_2025-06-30-initial.csv",
                           "snapshot_2025-06-30-reclose.csv"])
+
+    def failed_verify(self, *args):
+        """멈춘 verify 명령의 오류 문구. 한 줄이고 종료 코드는 1이다."""
+        out, err = io.StringIO(), io.StringIO()
+        with (contextlib.redirect_stdout(out), contextlib.redirect_stderr(err),
+              self.assertRaises(SystemExit) as end):
+            sqlserver.main(["verify", *map(str, args)])
+        self.assertEqual(end.exception.code, 1)
+        self.assertNotIn("같다", out.getvalue())
+        self.assertEqual(err.getvalue().count("\n"), 1, err.getvalue())
+        return err.getvalue()
+
+    def test_verify_tells_which_engine_stopped(self):
+        # 실효가 가입 사건보다 먼저 일어난 이력. 증감 검사를 뺀 SQL Server는 끝까지 간다
+        dataset = self.unbalanced_dataset()
+        databases.add(sqlserver._database_name(dataset, ()))
+        databases.add(sqlserver._database_name(FIXED20, ()))
+        with self.wrong_close("검사 없음", ("IF @bad IS NOT NULL EXEC calc.stop_close @bad;", "")):
+            self.assertRegex(self.failed_verify(dataset), "^SQLite만 멈췄다: .*증감 공식이 맞지 않는다")
+        with self.wrong_close("한쪽만 틀림", (SNAPSHOT_REINSTATEMENT, "('reinstatement', 3, 0)")):
+            self.assertRegex(self.failed_verify(FIXED20),
+                             "^SQL Server만 멈췄다: 2025-06-30-initial: 증감이 맞지 않는다")
+        self.assertRegex(self.failed_verify(dataset),
+                         "^두 엔진이 모두 멈췄다. SQL Server: .*증감이 맞지.* SQLite: .*증감 공식이")
+        # 1차 마감이 둘이면 SQLite 쪽은 InputError가 아닌 오류로 멈춘다
+        dataset = self.dataset()
+        rows = [(c["close_id"], "2025-06-30", c["close_type"], c["cutoff_at"])
+                for c in read_closes(dataset)]
+        write_closes(dataset, rows)
+        self.assertRegex(self.failed_verify(dataset), "^두 엔진이 모두 멈췄다.*SQLite: .*둘 이상")
+
+    def test_stale_copies_are_removed(self):
+        """강제로 끝난 실행이 남긴 사본은 하루가 지나면 다음 실행이 지운다. 다른 것은 두어야 한다."""
+        name = f"/tmp/load-{'%016x'}"
+        stale, fresh, other = name % 1, name % 2, "/tmp/load-test-other"
+
+        def shell(script):
+            return sqlserver._docker("exec", "--user", "0", sqlserver.CONTAINER, "bash", "-c",
+                                     script).stdout.split()
+
+        self.addCleanup(shell, f"rm -rf {stale} {fresh} {other}")
+        shell(f"mkdir -p {stale}/0 {fresh}/0 {other}; touch {stale}/0/a.csv;"
+              f" touch -d '25 hours ago' {stale} {other}")
+        databases.add(sqlserver.load_dataset(FIXED20))
+        self.assertEqual(shell(f"ls -d {stale} {fresh} {other}"), sorted([fresh, other]))
 
     def test_close_command_writes_results(self):
         databases.add(sqlserver._database_name(FIXED20, [B_ERR]))
