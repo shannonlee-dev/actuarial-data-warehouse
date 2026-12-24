@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import tempfile
 import unittest
@@ -162,10 +163,38 @@ class LargeDatasetTest(unittest.TestCase):
             self.assertIn(name, line)
 
     def test_large_option_writes_under_var(self):
-        with mock.patch.object(generate, "write_large") as write_large:
+        calls = mock.Mock()
+        with (mock.patch.object(generate, "write_large", calls.write_large),
+              mock.patch.object(generate, "publish_large", calls.publish_large)):
             generate.main(["--large"])
-        write_large.assert_called_once_with(generate.LARGE_DATASETS, ROOT / "var" / "data",
-                                            ROOT / "var" / "results")
+        # 두 벌을 모두 만들고 마감한 뒤에만 저장소의 해시와 요약을 바꾼다
+        self.assertEqual(calls.mock_calls, [
+            mock.call.write_large(generate.LARGE_DATASETS, ROOT / "var" / "data",
+                                  ROOT / "var" / "results"),
+            mock.call.publish_large(generate.LARGE_DATASETS, ROOT)])
+
+    def test_publish_large_writes_hashes_and_summaries(self):
+        small = tuple((name, 9, 11, 990011, variant, f"{name}-v1")
+                      for name, variant in (("small-b", "shifted"), ("small-a", "control")))
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            generate.write_large(small, root / "var" / "data", root / "var" / "results")
+            generate.publish_large(small, root)
+            hashes = (root / "data" / "full100k.sha256").read_bytes()
+            lines = hashes.decode("ascii").splitlines()
+            paths = [f"var/data/{name}/{table}.csv" for name in ("small-a", "small-b") for table in
+                     ("closes", "contracts", "coverages", "events", "transactions")]
+            self.assertEqual(lines, [f"{hashlib.sha256((root / p).read_bytes()).hexdigest()}  {p}"
+                                     for p in paths])
+            self.assertTrue(hashes.endswith(b"\n"))
+            for name, *_ in small:      # 계약별 스냅샷과 사건 인계 파일은 커서 뺀다
+                copied = root / "results" / name
+                self.assertEqual({p.name for p in copied.iterdir()},
+                                 {"close_summary.csv", "rollforward.csv", "reclose_diff.csv",
+                                  "quarantine.csv"})
+                for path in copied.iterdir():
+                    self.assertEqual(path.read_bytes(),
+                                     (root / "var" / "results" / name / path.name).read_bytes())
 
 
 class GeneratedCloseTest(unittest.TestCase):
