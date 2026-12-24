@@ -5,11 +5,12 @@ import unittest
 from pathlib import Path
 
 from closing.close import run_closes
-from closing.load import RULES, InputError, batch_counts, connect, load
+from closing.load import META, RULES, InputError, batch_counts, connect, load
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXED20 = ROOT / "data" / "fixed20"
 B_ERR = ROOT / "data" / "errors" / "B-ERR"
+B_HIST = ROOT / "data" / "errors" / "B-HIST"
 
 RULE_ORDER = [
     "missing_event_type",
@@ -21,6 +22,9 @@ RULE_ORDER = [
     "premium_after_maturity",
     "zero_sum_insured",
     "conflicting_contract_resend",
+    "event_after_termination",
+    "reinstatement_without_lapse",
+    "event_while_lapsed",
 ]
 
 
@@ -86,6 +90,92 @@ class LoadTests(unittest.TestCase):
         self.assertNotIn("if name ==", source)
 
 
+class HistoryTests(unittest.TestCase):
+    """불가능한 이력 규칙. 계약 하나의 통과한 사건 순서로 판단한다."""
+
+    def load_events(self, *events):
+        """고정 20건에 (event_id, 사건, 사건일, 적재일) 사건만 담은 배치를 붙여 마감한다."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        columns = ("event_id", "policy_id", "event_type", "event_date", "loaded_at", "cause")
+        with open(Path(tmp.name) / "events.csv", "w", encoding="utf-8", newline="") as f:
+            writer = csv.writer(f, lineterminator="\n")
+            writer.writerow(columns + META)
+            for event_id, kind, on, loaded in events:
+                at = f"{loaded}T12:00:00+09:00"
+                writer.writerow((event_id, event_id.split("-")[0], kind, on, at, "",
+                                 loaded, "PAS", "HIST", at, "HIST-v1"))
+        return run_closes(FIXED20, [Path(tmp.name)])
+
+    def rules(self, run):
+        return {row[1]: row[4] for row in run.quarantine}
+
+    def test_history_batch_quarantine(self):
+        db = connect()
+        self.addCleanup(db.close)
+        load(db, FIXED20, [B_HIST])
+        self.assertEqual(dict(db.execute("SELECT row_key, rule FROM quarantine").fetchall()), {
+            "000000000004-9101": "event_after_termination",
+            "000000000008-9102": "event_after_termination",
+            "000000000009-9101": "event_while_lapsed",
+            "000000000010-9101": "event_while_lapsed",
+            "000000000010-9102": "event_while_lapsed",
+            "000000000010-9104": "reinstatement_without_lapse",
+            "000000000014-9101": "reinstatement_without_lapse",
+            "000000000016-9101": "event_after_termination",
+        })
+        self.assertEqual({r[0] for r in db.execute(
+            "SELECT event_id FROM events WHERE load_batch_id = 'B-HIST'")},
+            {"000000000008-9101", "000000000009-9102", "000000000009-9103",
+             "000000000010-9103"})
+        self.assertIn(("B-HIST", 12, 4, 8), batch_counts(db))
+
+    def test_history_batch_close(self):
+        run = run_closes(FIXED20, [B_HIST])
+        last = run.summary[-1]
+        self.assertEqual((last["close_id"], last["status"]), ("2025-06-30-reclose", "보류"))
+        self.assertEqual((last["source_rows"], last["passed_rows"], last["quarantined_rows"]),
+                         (91, 83, 8))
+        self.assertEqual((last["in_force"], last["paying"], last["paying_premium_krw"]),
+                         (11, 10, 151_800))
+        causes = {row[0]: row[-1].split(";") for row in run.reclose_diffs["2025-06-30-reclose"]}
+        self.assertIn("000000000009-9102", causes["000000000009"])
+
+    def test_paid_up_with_same_day_reinstatement_passes(self):
+        # 000000000009는 2025-02-01부터 실효다. 납입완료가 번호가 앞서 먼저 검사된다
+        run = self.load_events(
+            ("000000000009-9101", "paid_up", "2025-06-15", "2025-06-16"),
+            ("000000000009-9102", "reinstatement", "2025-06-15", "2025-06-16"))
+        self.assertEqual(run.quarantine, [])
+
+    def test_out_of_order_reinstatement_is_held(self):
+        run = self.load_events(
+            ("000000000014-9102", "reinstatement", "2025-05-10", "2025-05-12"),
+            ("000000000014-9101", "lapse", "2025-04-01", "2025-05-20"))
+        self.assertEqual(self.rules(run), {"000000000014-9102": "reinstatement_without_lapse"})
+        self.assertIn("000000000014-9101", {row[0] for row in run.handoff})
+        self.assertEqual(run.summary[-1]["status"], "보류")
+
+    def test_lapse_counts_from_the_next_day(self):
+        # 000000000009의 실효일은 2025-02-01이다. 같은 날은 아직 실효 상태가 아니다
+        run = self.load_events(
+            ("000000000009-9101", "premium", "2025-02-01", "2025-06-16"),
+            ("000000000009-9102", "reinstatement", "2025-02-01", "2025-06-16"),
+            ("000000000009-9103", "premium", "2025-02-02", "2025-06-16"))
+        self.assertEqual(self.rules(run), {"000000000009-9102": "reinstatement_without_lapse",
+                                           "000000000009-9103": "event_while_lapsed"})
+
+    def test_same_day_rank_of_lapse_and_reinstatement(self):
+        # 앞선 실효(4월 1일)가 늦게 적재되어 5월 10일의 실효와 부활이 모두 통과한다.
+        # 부활의 번호가 뒤라서, 번호만으로 정렬하면 유지로 잘못 본다
+        run = self.load_events(
+            ("000000000014-9102", "lapse", "2025-05-10", "2025-05-12"),
+            ("000000000014-9101", "lapse", "2025-04-01", "2025-05-13"),
+            ("000000000014-9103", "reinstatement", "2025-05-10", "2025-05-14"),
+            ("000000000014-9104", "premium", "2025-06-20", "2025-06-21"))
+        self.assertEqual(self.rules(run), {"000000000014-9104": "event_while_lapsed"})
+
+
 class InputTests(unittest.TestCase):
     """고정 20건의 사본을 고쳐서 적재한다."""
 
@@ -122,6 +212,11 @@ class InputTests(unittest.TestCase):
         self.edit(batch, table, change)
         return batch
 
+    def copy_header(self, table, folder):
+        """고정 20건 <table>.csv의 제목 줄만 folder에 쓴다."""
+        with open(FIXED20 / f"{table}.csv", encoding="utf-8", newline="") as f:
+            (folder / f"{table}.csv").write_text(f.readline(), encoding="utf-8", newline="")
+
     def assert_stops(self, *words, batches=()):
         db = connect()
         self.addCleanup(db.close)
@@ -157,6 +252,19 @@ class InputTests(unittest.TestCase):
                 shutil.copytree(FIXED20, self.dataset, dirs_exist_ok=True)
                 self.edit(self.dataset, name, lambda rows: rows.clear())
                 self.assert_stops(f"{name}.csv", "행이 없다")
+        shutil.copytree(FIXED20, self.dataset, dirs_exist_ok=True)
+        for name in ("contracts", "coverages", "events", "transactions"):
+            with self.subTest(batch_file=name):
+                batch = self.tmp / f"only-{name}"
+                batch.mkdir()
+                self.copy_header(name, batch)
+                self.assert_stops(str(batch / f"{name}.csv"), "데이터 행이 없다",
+                                  batches=[batch])
+        with self.subTest(batch_file="데이터가 있는 events와 제목뿐인 transactions"):
+            batch = self.resend("events", event_id="000000000004-9001")
+            self.copy_header("transactions", batch)
+            self.assert_stops(str(batch / "transactions.csv"), "데이터 행이 없다",
+                              batches=[batch])
 
     def test_header_only_transactions_are_allowed(self):
         self.edit(self.dataset, "transactions", lambda rows: rows.clear())

@@ -16,8 +16,8 @@ from generator.calendar import due_date
 ROOT = Path(__file__).resolve().parents[1]
 DICTIONARY = ROOT / "docs" / "data-dictionary.md"
 PARAMS = ROOT / "generator" / "params.py"
-SOURCE_DIRS = ("fixed20", "errors/B-ERR", "dev100", "full1000-control", "full1000-shifted",
-               "assets")
+SOURCE_DIRS = ("fixed20", "errors/B-ERR", "errors/B-HIST", "dev100", "full1000-control",
+               "full1000-shifted", "assets")
 LABELS = ("관측", "계산", "가정")
 
 

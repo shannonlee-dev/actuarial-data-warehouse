@@ -94,7 +94,9 @@ class GeneratedCloseTest(unittest.TestCase):
     def test_committed_results_are_current(self):
         fixed20 = DATA / "fixed20"
         runs = {**self.runs, "fixed20": run_closes(fixed20),
-                "fixed20-with-errors": run_closes(fixed20, [DATA / "errors" / "B-ERR"])}
+                "fixed20-with-errors": run_closes(fixed20, [DATA / "errors" / "B-ERR"]),
+                "fixed20-with-history-errors": run_closes(fixed20,
+                                                          [DATA / "errors" / "B-HIST"])}
         for name, run in runs.items():
             with self.subTest(results=name), tempfile.TemporaryDirectory() as tmp:
                 write_results(run, Path(tmp))

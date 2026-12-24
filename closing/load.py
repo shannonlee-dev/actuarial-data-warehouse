@@ -4,12 +4,13 @@
 2. 계약 → 담보 → 사건 → 거래 순으로, 테이블마다 정해진 처리 순서대로 staging 행을
    하나씩 `RULES`에 대 본다. 처음 걸린 규칙 하나로 `quarantine`에 보내고, 하나도
    걸리지 않으면 형을 바꿔 통과 테이블에 넣는다. 규칙은 그때까지 통과한 행을 기준으로
-   판단한다.
+   판단한다. 그래서 정상인 두 사건도 거꾸로 도착하면(부활이 먼저, 실효가 나중) 앞의 것이
+   격리될 수 있다.
 3. `closes.csv`는 통제 파일이라 검사 없이 `closes`에 넣는다(데이터셋 폴더의 것만).
 
 규칙은 (이름, 대상 테이블, SQL 조건, 사유)의 목록이고, 적재 코드는 규칙 이름을 모른다.
 
-폴더·파일·데이터 행이 없을 때, 규칙이 다루지 않는 잘못된 값, 계약·사건이 어디에도 없는
+폴더·파일·데이터 행이 없을 때(추가 배치에 든 제목 줄뿐인 파일도 같다), 규칙이 다루지 않는 잘못된 값, 계약·사건이 어디에도 없는
 담보·거래는 격리하지 않고 `InputError`로 적재를 멈춘다.
 """
 import csv
@@ -90,6 +91,14 @@ class Rule(NamedTuple):
     reason: str
 
 
+# 이 사건의 날짜 전에 계약이 실효 상태인가(참 1, 거짓 0). 앞선 날짜의 통과한 실효·부활 가운데
+# 마지막이 실효라는 뜻이다. 같은 날이면 마감과 같은 순서(부활 다음 실효)로 본다.
+_LAPSED = ("((SELECT e.event_type FROM events AS e WHERE e.policy_id = stg_events.policy_id"
+           " AND e.event_type IN ('lapse', 'reinstatement')"
+           " AND e.event_date < stg_events.event_date"
+           " ORDER BY e.event_date DESC, e.event_type = 'lapse' DESC, e.event_id DESC"
+           " LIMIT 1) IS 'lapse')")
+
 RULES: list[Rule] = [
     Rule("missing_event_type", "events",
          "TRIM(COALESCE(stg_events.event_type, '')) = ''",
@@ -123,6 +132,18 @@ RULES: list[Rule] = [
          "EXISTS (SELECT 1 FROM contracts AS c WHERE c.policy_id = stg_contracts.policy_id"
          f" AND ({_differs(_BY_TABLE['contracts'], 'c', 'stg_contracts')}))",
          "속성이 바뀐 재적재"),
+    Rule("event_after_termination", "events",
+         "EXISTS (SELECT 1 FROM events AS e WHERE e.policy_id = stg_events.policy_id"
+         " AND e.event_type IN ('surrender', 'maturity')"
+         " AND stg_events.event_date > e.event_date)",
+         "해약·만기 후 사건"),
+    Rule("reinstatement_without_lapse", "events",
+         f"stg_events.event_type = 'reinstatement' AND NOT {_LAPSED}",
+         "실효 없는 부활"),
+    # 납입기일이 끝난 뒤 부활하면 같은 날 납입완료가 부활보다 먼저 온다. 그래서 납입완료는 뺀다.
+    Rule("event_while_lapsed", "events",
+         f"stg_events.event_type NOT IN ('reinstatement', 'paid_up') AND {_LAPSED}",
+         "실효 중 사건"),
 ]
 
 
@@ -275,8 +296,9 @@ def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path
     """데이터셋과 추가 배치를 staging에 넣고 규칙으로 통과·격리를 나눈다.
 
     데이터셋 폴더에는 원천 CSV 4개와 closes.csv가 모두 있어야 하고, 거래 말고는 데이터 행이
-    있어야 한다. 추가 배치는 있는 CSV만 읽는다(오류 배치는 계약·사건만 있다). 실패하면 DB에
-    아무 행도 남기지 않는다.
+    있어야 한다. 추가 배치는 있는 CSV만 읽고(오류 배치는 계약·사건만 있다), 있는 CSV에는 모두
+    데이터 행이 있어야 한다. 보낼 것이 없는 테이블은 파일을 뺀다. 실패하면 DB에 아무 행도
+    남기지 않는다.
     """
     dirs = [Path(dataset_dir), *(Path(d) for d in extra_batches)]
     _check_files(dirs[0], dirs[1:])
@@ -286,7 +308,7 @@ def load(db: sqlite3.Connection, dataset_dir: Path, extra_batches: Sequence[Path
         for d in dirs:
             for source in SOURCES:
                 _stage(db, source, d / f"{source.table}.csv",
-                       needs_rows=d is dirs[0] and source.table != "transactions")
+                       needs_rows=d is not dirs[0] or source.table != "transactions")
         _load_closes(db, Path(dataset_dir) / "closes.csv")
         for source in SOURCES:
             _process(db, source, starts[source.table])
