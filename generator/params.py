@@ -85,9 +85,9 @@ CLAIM_LAG_SPEED = 0.7
 # --- 기간·시각 ---
 # 가정 — 설계 5.1(관찰 기간 2020-07-01~2025-06-30, 상품 출시 2014-07-01)
 WINDOW_START, WINDOW_END, PRODUCT_LAUNCH = date(2020, 7, 1), date(2025, 6, 30), date(2014, 7, 1)
-# 가정 — 한국 표준시 UTC+09:00 (CSV 시각 표기 규칙, 계획 Global Constraints)
+# 가정 — 한국 표준시 UTC+09:00 (CSV 시각 표기 규칙)
 KST = timezone(timedelta(hours=9))
-# 가정 — 계획 매개변수 표(추출 시각 2025-08-31T23:59:59+09:00)
+# 가정 — 추출 시각 2025-08-31T23:59:59+09:00
 EXTRACT_AT = datetime(2025, 8, 31, 23, 59, 59, tzinfo=KST)
 # 가정 — 보고서 적재 지연 표(일 배치 07:00, 마감 18:00)
 BATCH_TIME, CLOSE_TIME = time(7, 0), time(18, 0)

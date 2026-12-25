@@ -26,8 +26,8 @@ SAME_DAY_ORDER = ("issue", "premium", "paid_up", "reinstatement", "lapse", "surr
 _RANK = {t: i for i, t in enumerate(SAME_DAY_ORDER)}
 _EXITS = frozenset({"lapse", "surrender", "death", "maturity"})
 VARIANTS = ("control", "shifted")
-CLAIM_TIME = time(10, 0)    # 해약·사망 접수 적재 시각(계획 Task 6 적재 시각 규칙)
-_DAYS_PER_MONTH = 30.4      # 청구 지연 개월 → 일(계획 Task 6 적재 시각 규칙)
+CLAIM_TIME = time(10, 0)    # 해약·사망 접수 적재 시각
+_DAYS_PER_MONTH = 30.4      # 청구 지연 개월 → 일
 
 
 @dataclass(frozen=True)

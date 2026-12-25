@@ -23,6 +23,8 @@ from generator.calendar import due_date
 
 ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
+USAGE = ROOT / "docs" / "usage.md"
+SPEC = ROOT / "warehouse.md"
 DICTIONARY = ROOT / "docs" / "data-dictionary.md"
 PERFORMANCE = ROOT / "docs" / "performance.md"
 PARAMS = ROOT / "generator" / "params.py"
@@ -175,9 +177,9 @@ class DecisionMonthRuleTest(unittest.TestCase):
                       text)
 
 
-class ReadmeTest(unittest.TestCase):
-    def test_readme_completion_criteria(self):
-        body = sections(README.read_text(encoding="utf-8"))["완료 기준"]
+class GuideTest(unittest.TestCase):
+    def test_completion_criteria(self):
+        body = sections(SPEC.read_text(encoding="utf-8"))["완료 기준"]
         self.assertNotIn("- [ ]", body)
         items = re.split(r"^- \[x\] ", body, flags=re.M)[1:]
         self.assertEqual(len(items), 2)
@@ -192,11 +194,12 @@ class ReadmeTest(unittest.TestCase):
                 self.assertRegex(lines["증빙"], r"\]\((results|docs|tests)/[^)]+\)")
 
     def test_command_files_exist(self):
-        """README와 성능 기록에 적은 명령의 파일과 폴더가 저장소에 있다. var/는 만들어야 생긴다."""
-        for page in (README, PERFORMANCE):
+        """문서에 적은 명령의 파일과 폴더가 저장소에 있다. var/는 만들어야 생긴다."""
+        for page in (README, USAGE, SPEC, PERFORMANCE):
             text = page.read_text(encoding="utf-8")
             blocks = re.findall(r"^```bash\n(.*?)^```", text, flags=re.M | re.S)
-            commands = [line for block in blocks for line in block.splitlines()]
+            commands = [line for block in blocks for line in block.splitlines()
+                        if not line.startswith(("git clone ", "cd "))]
             commands += re.findall(r"`((?:python3|git) [^`]+)`", text)
             self.assertTrue(commands, page.name)
             for command in commands:
@@ -206,7 +209,7 @@ class ReadmeTest(unittest.TestCase):
                             self.assertTrue((ROOT / word).exists())
 
     def test_sqlserver_example(self):
-        text = README.read_text(encoding="utf-8")
+        text = USAGE.read_text(encoding="utf-8")
         self.assertIn("python3 sqlserver.py up --accept-eula\n"
                       "python3 sqlserver.py verify data/fixed20\n"
                       "python3 sqlserver.py down\n", text)
@@ -218,7 +221,7 @@ class ReadmeTest(unittest.TestCase):
         # HEAD가 없으면 git add만 해도 차이가 사라진다
         command = ("git diff --exit-code HEAD -- data/full100k.sha256 results/full100k-control"
                    " results/full100k-shifted")
-        for page in (README, DICTIONARY, ROOT / "generate.py"):
+        for page in (USAGE, ROOT / "generate.py"):
             text = page.read_text(encoding="utf-8")
             with self.subTest(page=page.name):
                 self.assertIn(command, text)
@@ -246,6 +249,8 @@ class CommittedNumbersTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.readme = README.read_text(encoding="utf-8")
+        cls.usage = USAGE.read_text(encoding="utf-8")
+        cls.spec = SPEC.read_text(encoding="utf-8")
         cls.performance = PERFORMANCE.read_text(encoding="utf-8")
         cls.dictionary = DICTIONARY.read_text(encoding="utf-8")
         cls.closes = {name: {r["close_id"]: r for r in read_result(name, "close_summary.csv")}
@@ -285,7 +290,8 @@ class CommittedNumbersTest(unittest.TestCase):
         shifted = self.found(r"종료 수 — 합계\(변화 표본\) \| ([\d,]+)건")
         self.assertIn(f"{control}건에서 {shifted}건", self.readme)
         deaths = self.found(r"사망 건수 — 5년, 전체 100,000건 \| ([\d,]+)건")
-        self.assertIn(f"사망 {deaths}건", self.readme)
+        for text in (self.readme, self.spec):
+            self.assertIn(f"사망 {deaths}건으로는", text)
 
     def test_verdicts(self):
         for file, name in (("comparison.md", "1,000건"), ("comparison-100k.md", "10만 건")):
@@ -294,7 +300,7 @@ class CommittedNumbersTest(unittest.TestCase):
                 r"전체 (\d+)행: PASS (\d+) · FAIL (\d+) · 비교불가 (\d+)\n"
                 r"- 구간으로 판정한 행은 (\d+)개다. 그 가운데 95% 구간을 벗어난 행은 (\d+)개",
                 text).groups()
-            row = [r for r in rows(self.readme) if r[0].startswith(name) and file in r[0]]
+            row = [r for r in rows(self.usage) if r[0].startswith(name) and file in r[0]]
             with self.subTest(file=file):
                 self.assertEqual([r[1:] for r in row],
                                  [[total, passed, failed, skipped, f"{judged}행 중 {outside}행"]])
@@ -336,19 +342,22 @@ class CommittedNumbersTest(unittest.TestCase):
             self.assertEqual(int(last["quarantined_rows"]), len(held))
             counts.append(len(held))
         self.assertIn(f"{counts[0]}행과 {counts[1]}행", self.readme)
-        self.assertEqual(set(re.findall(r"격리 (\d+)행", self.readme)), {str(counts[0])})
+        for text in (self.usage, self.spec):
+            self.assertEqual(set(re.findall(r"격리 (\d+)행", text)), {str(counts[0])})
 
     def test_fixed20_reclose(self):
         """마감 출력의 마지막 두 줄과 재마감으로 바뀐 보험료."""
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
             close.main([str(ROOT / "data" / "fixed20"), "--out", tmp])
-        self.assertIn("\n".join(["```text", *out.getvalue().splitlines()[-2:], "```"]), self.readme)
+        for text in (self.readme, self.usage):
+            self.assertIn("\n".join(["```text", *out.getvalue().splitlines()[-2:], "```"]), text)
         first, second = read_result("fixed20", "close_summary.csv")[-2:]
         less = int(first["paying_premium_krw"]) - int(second["paying_premium_krw"])
-        self.assertIn(f"재마감에서 월보험료가 {less:,}원 줄었다", self.readme)
+        for text in (self.readme, self.usage):
+            self.assertIn(f"재마감에서 월보험료가 {less:,}원 줄었다", text)
         changes = sorted(int(r["reclose_premium"]) - int(r["initial_premium"])
                          for r in read_result("fixed20", "reclose_diff.csv"))
-        shown = re.findall(r"\(([−+])([\d,]+)원\)", self.readme)
+        shown = re.findall(r"\(([−+])([\d,]+)원\)", self.usage)
         self.assertEqual(sorted(int(n.replace(",", "")) * (1 if sign == "+" else -1)
                                 for sign, n in shown), changes)
 
@@ -377,20 +386,20 @@ class CommittedNumbersTest(unittest.TestCase):
     def test_error_batches(self):
         last = read_result("fixed20-with-errors", "close_summary.csv")[-1]
         self.assertIn(f"원천 {last['source_rows']}행이 통과 {last['passed_rows']}행과"
-                      f" [격리 {last['quarantined_rows']}행]", self.readme)
+                      f" [격리 {last['quarantined_rows']}행]", self.usage)
         before = read_result("fixed20", "close_summary.csv")[-1]
         after = read_result("fixed20-with-history-errors", "close_summary.csv")[-1]
         held = int(after["quarantined_rows"])
-        self.assertIn(f"[{held}행](results/fixed20-with-history-errors/quarantine.csv)",
-                      self.readme)
+        self.assertIn(f"[{held}행](../results/fixed20-with-history-errors/quarantine.csv)",
+                      self.usage)
         passed = count_rows(ROOT / "data" / "errors" / "B-HIST" / "events.csv") - held
-        self.assertIn(f"정상 사건 {passed}행은 통과", self.readme)
+        self.assertIn(f"정상 사건 {passed}행은 통과", self.usage)
         self.assertIn(f"유지 계약이 {before['in_force']}건에서 {after['in_force']}건으로",
-                      self.readme)
+                      self.usage)
 
     def test_verify_example(self):
         files, size = total_bytes("fixed20")
-        self.assertIn(f"\n견준 파일 {files}개, {size:,}바이트\n", self.readme)
+        self.assertIn(f"\n견준 파일 {files}개, {size:,}바이트\n", self.usage)
 
     def test_shift_window(self):
         """변화 표본을 말하는 곳에 해지율을 올린 기간과 회차를 함께 적는다."""
@@ -401,7 +410,7 @@ class CommittedNumbersTest(unittest.TestCase):
         for words in (window, f"이 기간에 든 {months}", "계약과 난수가 같아"):
             self.assertIn(words, row)
         # 명세의 요구는 그대로 두고, 만든 표본의 기간은 그 아래 현재 상태에 적는다
-        lines = (ROOT / "warehouse.md").read_text(encoding="utf-8").splitlines()
+        lines = self.spec.splitlines()
         self.assertEqual([line[:5] for line in lines if window in line], ["위 5번의"])
         self.assertIn(f" {months} 해지율이 변한 표본과 변화 없는 표본을 구분한다.",
                       next(line for line in lines if line.startswith("5. ")))
@@ -442,6 +451,13 @@ class CommittedNumbersTest(unittest.TestCase):
             self.assertIn(words, self.dictionary)
 
 
+def anchors(page):
+    """GitHub이 제목에 붙이는 앵커. 소문자로 바꾸고 문장부호를 빼고 빈칸을 -로 바꾼다."""
+    text = re.sub(r"^```.*?^```", "", page.read_text(encoding="utf-8"), flags=re.M | re.S)
+    return {re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+            for title in re.findall(r"^#+ +(.+)$", text, flags=re.M)}
+
+
 class LinkTest(unittest.TestCase):
     def test_local_links_stay_inside(self):
         pages = [*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md")]
@@ -449,12 +465,16 @@ class LinkTest(unittest.TestCase):
         checked = 0
         for page in pages:
             for link in re.findall(r"\]\(([^)]+)\)", page.read_text(encoding="utf-8")):
-                if link.startswith(("https://", "http://", "#")):
+                if link.startswith(("https://", "http://")):
                     continue
                 with self.subTest(page=page.name, link=link):
-                    target = (page.parent / unquote(link.split("#")[0])).resolve()
+                    path = unquote(link.partition("#")[0])
+                    target = (page.parent / path).resolve() if path else page
                     self.assertTrue(target.is_relative_to(ROOT))
                     self.assertTrue(target.is_file())
+                    anchor = unquote(link.partition("#")[2])
+                    if anchor and target.suffix == ".md":
+                        self.assertIn(anchor, anchors(target))
                     checked += 1
         self.assertGreater(checked, 0)
 

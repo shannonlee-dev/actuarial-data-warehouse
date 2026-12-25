@@ -36,24 +36,7 @@
 
 `python3 generate.py`는 같은 시드로 100건, 1,000건, 자산 데이터를 바이트까지 똑같이 다시 만든다. 10만 건은 만들지 않는다.
 
-### 10만 건 표본 만들기
-
-1,000건으로는 해지율 변화와 사망을 우연과 구별하기 어려워 10만 건 한 쌍을 따로 두었다. 원천이 한 벌에 약 880MB라서 저장소에는 넣지 않았다. 아래 명령을 저장소 맨 위에서 차례로 실행한다.
-
-```bash
-# 1. 원천과 마감 결과를 var/ 아래에 만든다. 저장소의 해시와 마감 요약도 새로 쓴다
-python3 generate.py --large
-# 2. 새로 쓴 해시와 요약이 커밋된 것과 같은지 확인한다. 다르면 차이가 나오고 종료 코드가 1이다
-git diff --exit-code HEAD -- data/full100k.sha256 results/full100k-control results/full100k-shifted
-# 3. 비교표를 다시 만든다
-python3 compare.py --large
-```
-
-- **다시 만든 결과가 납품한 것과 같은지는 2번으로 확인한다.** `sha256sum -c data/full100k.sha256`은 `var/`의 원천이 지금 해시 파일과 맞는지만 본다. 1번이 해시 파일도 새로 쓰기 때문에, 1번 바로 뒤에는 다른 데이터를 만들었어도 늘 통과한다. 전에 만들어 둔 원천이 그 뒤로 바뀌거나 깨지지 않았는지 볼 때 쓴다.
-- 1번은 두 번 돌려 28분과 20분, 3번은 1분 걸렸다. 최대 메모리는 약 3.2GB였다. 디스크는 끝난 뒤 `var/`에 약 2.9GB가 남고, 도중에는 SQLite 임시 파일(`/var/tmp`)까지 합쳐 최대 약 4.9GB를 썼다. 한 컴퓨터에서 잰 값이라 다른 컴퓨터에서는 다를 수 있다. **여유 공간은 10GB를 권한다.** 이 표본을 SQL Server로도 대조하려면(`python3 sqlserver.py verify var/data/full100k-control`) 결과 파일과 컨테이너 안의 사본·데이터베이스가 더 필요하므로 20GB를 권한다. [나눠 잰 값](performance.md#메모리와-디스크)이 따로 있다.
-- **저장소에 있는 것**: 원천 CSV 10개의 해시(`data/full100k.sha256`), 마감 요약·증감·재마감 차이·격리 목록(`results/full100k-control/`, `results/full100k-shifted/`), [비교표](../results/comparison-100k.md). 다시 만들어도 이 파일들은 바뀌지 않아야 한다.
-- **`var/`에만 있는 것**: 원천 CSV, 계약별 스냅샷, 사건 전달 파일. 열의 뜻은 작은 표본과 같다.
-- 두 표본 모두 마감 6건이 `확정`이고 격리된 행은 없다.
+10만 건 한 쌍은 원천이 한 벌에 약 880MB라서 저장소에 넣지 않았다. [만드는 방법과 저장소에 있는 것](usage.md#10만-건-표본-만들기)은 실행 안내에 있다.
 
 ## 파일 형식
 
@@ -230,7 +213,7 @@ python3 compare.py --large
 
 ### SQL Server로 마감할 때
 
-`python3 sqlserver.py close <데이터셋 폴더>`는 같은 이름과 열의 파일을 `var/sqlserver/<데이터셋>/`에 쓴다. `python3 sqlserver.py verify <데이터셋 폴더>`는 두 엔진으로 각각 마감해 비교만 하고 결과 파일을 남기지 않는다. 두 명령 모두 `--with <배치 폴더>`를 붙일 수 있다. 켜고 끄는 법은 [README](../README.md#sql-server에서-같은-마감)에, 비교한 결과와 걸린 시간은 [대조와 실행 시간](performance.md)에 있다.
+`python3 sqlserver.py close <데이터셋 폴더>`는 같은 이름과 열의 파일을 `var/sqlserver/<데이터셋>/`에 쓴다. `python3 sqlserver.py verify <데이터셋 폴더>`는 두 엔진으로 각각 마감해 비교만 하고 결과 파일을 남기지 않는다. 두 명령 모두 `--with <배치 폴더>`를 붙일 수 있다. 켜고 끄는 법은 [실행 안내](usage.md#sql-server에서-같은-마감)에, 비교한 결과와 걸린 시간은 [대조와 실행 시간](performance.md)에 있다.
 
 SQLite와 다른 점은 다음과 같다. 멈출 때는 값을 말없이 자르거나 버리지 않고 이유를 알린다.
 
@@ -368,7 +351,7 @@ SQL Server로 마감해도 같은 입력에서 멈춘다. SQL Server만 멈추�
 
 04번(경험통계)과 20번 프로젝트에 넘기는 파일이다. 마지막 재마감까지 통과한 사건 하나가 한 행이고, 분석에 자주 쓰는 계약 속성을 붙였다. 키는 `event_id`다.
 
-04번이 쓸 10만 건 파일은 `var/results/full100k-control/handoff_events.csv`(3,350,733행)와 `var/results/full100k-shifted/handoff_events.csv`(3,338,390행)다. 한 파일이 약 540MB라 저장소에는 없다. [만드는 법](#10만-건-표본-만들기)대로 먼저 만든다.
+04번이 쓸 10만 건 파일은 `var/results/full100k-control/handoff_events.csv`(3,350,733행)와 `var/results/full100k-shifted/handoff_events.csv`(3,338,390행)다. 한 파일이 약 540MB라 저장소에는 없다. [만드는 법](usage.md#10만-건-표본-만들기)대로 먼저 만든다.
 
 | 열 | 뜻 |
 |---|---|

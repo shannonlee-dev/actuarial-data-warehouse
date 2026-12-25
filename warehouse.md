@@ -1,6 +1,6 @@
 # 13. 계리 데이터웨어하우스 개발 명세
 
-[실행 방법과 완료 기준](README.md)
+[소개와 빠른 시작](README.md) · [실행 안내](docs/usage.md) · [완료 기준](#완료-기준)
 
 ## 업무 범위
 
@@ -15,6 +15,29 @@
 - **검증과 해석** 계약 상태·경과기간·노출량·A/E의 SQL 집계를 독립 계산과 비교하고 과거 평가일을 재현한다.
 - **산출물** ERD, DDL, SQL 분석 쿼리, ETL 프로그램, 데이터 사전, 데이터 품질 검증 보고서.
 - **도구 후보** SQL Server, T-SQL, Python, SAS, ETL, AWS S3, Linux
+
+## 완료 기준
+
+- [x] 두 분기 말의 잔존 계약과 보험료를 원천에서 재구성하고 오류 행을 분리한다.
+  - **재현** `python3 close.py data/fixed20`, `python3 close.py data/fixed20 --with data/errors/B-ERR`, `python3 generate.py`, `python3 generate.py --large`, `python3 sqlserver.py verify data/fixed20`
+  - **증빙** 고정 20건의 [손계산 기대값](docs/fixed20-expected.md)과 [마감 요약](results/fixed20/close_summary.csv), [격리 33행](results/fixed20-with-errors/quarantine.csv), 10만 건의 [마감 요약](results/full100k-control/close_summary.csv)·[증감 대사](results/full100k-control/rollforward.csv)·[재마감 차이](results/full100k-control/reclose_diff.csv), [두 엔진의 대조 결과](docs/performance.md#대조-결과)
+  - **한계** 재마감으로 값이 바뀌는 사례는 고정 20건의 3건과 10만 건의 늦게 보고된 사망 3건이다. 100건과 1,000건에는 없다. 생성 데이터에는 오류를 넣지 않아 격리는 고정 20건에 붙인 배치 두 개에서만 확인했다. 모두 합성 데이터다.
+- [x] 실행 근거와 미구현 범위를 개발 명세에 따라 남겼다.
+  - **재현** `python3 compare.py`, `python3 -m unittest discover -s tests`
+  - **증빙** [데이터 사전](docs/data-dictionary.md), 공개 통계 비교표([1,000건](results/comparison.md), [10만 건](results/comparison-100k.md)), [엔진 대조와 실행 시간](docs/performance.md), 설계 문서([첫 마감](docs/2026-12-23-synthetic-term-life-design.md), [10만 건과 SQL Server](docs/2026-12-24-large-sample-sqlserver-design.md))
+  - **한계** 가입자 구성, 해지율, 부활률은 공개 통계가 부족해 가정이 많다. 데이터 사전에 값마다 근거를 구분해 적었다. 10만 건의 사망 173건으로는 전체와 남녀 수준까지만 볼 수 있고 나이별 사망률은 볼 수 없다.
+
+이 체크는 [업무 범위](#업무-범위) 가운데 계약 마감이 끝났다는 뜻이다.
+
+### 아직 만들지 않은 것
+
+- 명세의 부하 시험(계약 10만·담보 25만·사고 5만·자산 2만 건). 10만 건 마감에 걸린 시간만 [기록](docs/performance.md)했다
+- 요약 테이블·파티션의 적용 전후 비교
+- 경과기간, 노출량(위험에 놓인 기간), A/E(실제/예상 비율)의 SQL 집계와 독립 계산의 비교
+- 사업비 이력, 금리·가정·평가 결과를 실행 ID로 잇는 일
+- 03번 모델 입력까지 이어지는 보험료 대사
+- ERD(테이블 관계도)와 데이터 품질 검증 보고서
+- 종신·건강보험 등 다른 상품과 손해보험
 
 ## 첫 구현
 

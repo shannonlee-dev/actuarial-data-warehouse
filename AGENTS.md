@@ -12,4 +12,4 @@
 - `python3 generate.py --large`, `python3 compare.py --large`로 10만 건 표본과 비교표를 다시 만든다. 원천은 저장소에 없는 `var/`에 쓴다.
 - `python3 sqlserver.py up --accept-eula`, `python3 sqlserver.py verify data/fixed20`, `python3 sqlserver.py down`으로 SQL Server 결과를 SQLite와 대조한다. Docker와 사용권 동의가 필요하다.
 
-완료 시 README의 완료 기준별로 재현 절차, 증빙 위치와 남은 한계를 표시한다. 개별 예제의 통과와 전체 업무의 완료를 구분한다.
+완료 시 [완료 기준](warehouse.md#완료-기준)별로 재현 절차, 증빙 위치와 남은 한계를 표시한다. 개별 예제의 통과와 전체 업무의 완료를 구분한다.

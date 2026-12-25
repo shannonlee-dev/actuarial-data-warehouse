@@ -9,8 +9,6 @@ from generator.calendar import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-SURVEY_LT = (ROOT / "research" / "research_notes" / "정기보험 합성 데이터 공개 통계"
-             / "life_tables")
 
 
 class CalendarTest(unittest.TestCase):
@@ -68,21 +66,17 @@ class CalendarTest(unittest.TestCase):
             self.assertTrue(r["source"].strip(), r["date"])
         self.assertEqual(min(dates), "2014-01-01")
 
-    def test_life_tables_copied_unchanged(self):
-        def rows(p):
-            with open(p, encoding="utf-8") as f:
-                return list(csv.reader(f))
+    def test_life_tables_shape(self):
+        """연도마다 0~99세와 100+가 한 줄씩 있고 확률은 0과 1 사이다."""
         for y in range(2020, 2026):
-            name = f"lt{y}_qx.csv"
-            self.assertEqual(rows(ROOT / "data/reference/life_tables" / name),
-                             rows(SURVEY_LT / name))
-        mine = rows(ROOT / "data/reference/life_tables/lt2025_qx.csv")
-        orig = rows(SURVEY_LT / "lt2025_qx.csv")
-        age_col = 0
-        r40 = [r for r in mine if r[age_col] == "40"]
-        self.assertTrue(r40)
-        self.assertEqual(r40, [r for r in orig if r[age_col] == "40"])
-        self.assertEqual(mine[-1][age_col], "100+")
+            with open(ROOT / f"data/reference/life_tables/lt{y}_qx.csv", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            with self.subTest(year=y):
+                self.assertEqual([r["age"] for r in rows], [str(a) for a in range(100)] + ["100+"])
+                for r in rows:
+                    for sex in ("qx_male", "qx_female"):
+                        self.assertTrue(0 < float(r[sex]) <= 1, (r["age"], sex))
+                self.assertEqual((float(rows[-1]["qx_male"]), float(rows[-1]["qx_female"])), (1, 1))
 
 
 if __name__ == "__main__":

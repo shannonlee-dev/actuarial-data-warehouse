@@ -1,7 +1,7 @@
 # 고정 20건 기대값(손계산)
 
 `data/fixed20/`의 손으로 쓴 CSV에서, 생성기나 SQL을 쓰지 않고 손으로 계산한 기대값이다.
-Task 4의 `tests/test_close.py`가 이 표를 그대로 검사한다.
+`tests/test_close.py`가 이 표를 그대로 검사한다.
 
 ## 기대값
 
